@@ -1242,6 +1242,192 @@ async fn delete_cert(
     }
 }
 
+// ── CrowdSec (LAPI centrale su server1, via helper) ───────────────
+// Mappa scritta dal bouncer su questo nodo: gli IP che HAProxy blocca ora
+const CROWDSEC_MAP: &str = "/var/lib/crowdsec-haproxy/crowdsec.map";
+const BAN_IGNORE: &str = "/etc/haproxy/ban-ignore.lst";
+
+#[derive(Deserialize)]
+struct CsIpRequest {
+    ip: String,
+}
+
+#[derive(Deserialize)]
+struct CsAllowRequest {
+    ip:          String,
+    description: String,
+}
+
+#[derive(Serialize)]
+struct BanIgnoreEntry {
+    value:   String,
+    // Commento sopra la voce (o sopra il gruppo di voci)
+    comment: String,
+}
+
+fn parse_ip(raw: &str) -> Result<std::net::IpAddr, String> {
+    raw.trim().parse::<std::net::IpAddr>().map_err(|_| format!("Indirizzo IP non valido: {}", raw.trim()))
+}
+
+// "a.b.c.d" o "a.b.c.d/nn" (anche IPv6) contiene ip?
+fn net_contains(net: &str, ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    let (addr, len) = match net.split_once('/') {
+        Some((a, l)) => (a, l.parse::<u32>().ok()),
+        None => (net, None),
+    };
+    match (addr.parse::<IpAddr>(), ip) {
+        (Ok(IpAddr::V4(n)), IpAddr::V4(i)) => {
+            let len = len.unwrap_or(32).min(32);
+            let mask = if len == 0 { 0 } else { u32::MAX << (32 - len) };
+            (u32::from(n) & mask) == (u32::from(i) & mask)
+        }
+        (Ok(IpAddr::V6(n)), IpAddr::V6(i)) => {
+            let len = len.unwrap_or(128).min(128);
+            let mask = if len == 0 { 0 } else { u128::MAX << (128 - len) };
+            (u128::from(n) & mask) == (u128::from(i) & mask)
+        }
+        _ => false,
+    }
+}
+
+fn read_ban_ignore() -> Vec<BanIgnoreEntry> {
+    let content = fs::read_to_string(BAN_IGNORE).unwrap_or_default();
+    let mut comment = String::new();
+    let mut out = Vec::new();
+    for line in content.lines() {
+        let l = line.trim();
+        if let Some(c) = l.strip_prefix('#') {
+            comment = c.trim().to_string();
+        } else if !l.is_empty() {
+            out.push(BanIgnoreEntry { value: l.to_string(), comment: comment.clone() });
+        }
+    }
+    out
+}
+
+// Prima riga JSON dell'helper; le righe successive sono note (ban-ignore.lst)
+async fn run_crowdsec(state: &AppState, args: Vec<String>) -> Result<(serde_json::Value, Vec<String>), String> {
+    let config = state.config.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        let mut a: Vec<&str> = vec!["crowdsec"];
+        a.extend(args.iter().map(|s| s.as_str()));
+        run_helper(&config, &a)
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()))?;
+    let mut lines = out.lines();
+    let first = lines.next().unwrap_or("");
+    let value = serde_json::from_str(first).map_err(|_| format!("Risposta CrowdSec non valida: {}", first.chars().take(200).collect::<String>()))?;
+    Ok((value, lines.map(|s| s.to_string()).filter(|s| !s.trim().is_empty()).collect()))
+}
+
+fn json_ok<T: Serialize>(message: String, data: T) -> Response {
+    Json(ApiResponse { success: true, message, data: Some(data) }).into_response()
+}
+
+async fn cs_decisions(State(state): State<AppState>) -> Response {
+    match run_crowdsec(&state, vec!["decisions".into()]).await {
+        Ok((v, _)) => {
+            let n = v.as_array().map_or(0, |a| a.len());
+            json_ok(format!("{} ban attivi", n), v)
+        }
+        Err(e) => reply(StatusCode::BAD_GATEWAY, false, e),
+    }
+}
+
+async fn cs_alerts(State(state): State<AppState>) -> Response {
+    match run_crowdsec(&state, vec!["alerts".into()]).await {
+        Ok((v, _)) => json_ok("avvisi".to_string(), v),
+        Err(e) => reply(StatusCode::BAD_GATEWAY, false, e),
+    }
+}
+
+async fn cs_allowlist(State(state): State<AppState>) -> Response {
+    match run_crowdsec(&state, vec!["allowlist".into()]).await {
+        Ok((v, _)) => json_ok(
+            "allowlist".to_string(),
+            serde_json::json!({ "crowdsec": v, "ban_ignore": read_ban_ignore() }),
+        ),
+        Err(e) => reply(StatusCode::BAD_GATEWAY, false, e),
+    }
+}
+
+async fn cs_check(State(state): State<AppState>, Path(ip): Path<String>) -> Response {
+    let addr = match parse_ip(&ip) {
+        Ok(a) => a,
+        Err(e) => return reply(StatusCode::BAD_REQUEST, false, e),
+    };
+    // Cosa vede HAProxy su questo nodo, indipendentemente dalla LAPI
+    let blocked = fs::read_to_string(CROWDSEC_MAP)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.split_whitespace().next())
+        .any(|n| net_contains(n, addr));
+    let ignored: Vec<BanIgnoreEntry> = read_ban_ignore().into_iter().filter(|e| net_contains(&e.value, addr)).collect();
+    match run_crowdsec(&state, vec!["check".into(), addr.to_string()]).await {
+        Ok((mut v, _)) => {
+            if let Some(o) = v.as_object_mut() {
+                o.insert("haproxy_blocked".into(), blocked.into());
+                o.insert("ban_ignore".into(), serde_json::to_value(&ignored).unwrap_or_default());
+            }
+            json_ok(addr.to_string(), v)
+        }
+        Err(e) => reply(StatusCode::BAD_GATEWAY, false, e),
+    }
+}
+
+async fn cs_unban(State(state): State<AppState>, Json(req): Json<CsIpRequest>) -> Response {
+    let addr = match parse_ip(&req.ip) {
+        Ok(a) => a.to_string(),
+        Err(e) => return reply(StatusCode::BAD_REQUEST, false, e),
+    };
+    match run_crowdsec(&state, vec!["unban".into(), addr.clone()]).await {
+        Ok((v, _)) => {
+            let r = v.get("result").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            log_action(&state.config, "CROWDSEC", &addr, &format!("ban tolto ({})", r));
+            reply(StatusCode::OK, true, format!("{}: ban tolto, HAProxy lo sblocca entro ~30 secondi", addr))
+        }
+        Err(e) => reply(StatusCode::BAD_GATEWAY, false, e),
+    }
+}
+
+async fn cs_allow_add(State(state): State<AppState>, Json(req): Json<CsAllowRequest>) -> Response {
+    let addr = match parse_ip(&req.ip) {
+        Ok(a) => a.to_string(),
+        Err(e) => return reply(StatusCode::BAD_REQUEST, false, e),
+    };
+    let desc = req.description.trim().to_string();
+    if desc.is_empty() || desc.chars().count() > 100 || desc.contains(['\n', '\r']) {
+        return reply(StatusCode::BAD_REQUEST, false, "Descrizione obbligatoria, una riga, max 100 caratteri".to_string());
+    }
+    match run_crowdsec(&state, vec!["allow-add".into(), addr.clone(), desc.clone()]).await {
+        Ok((v, notes)) => {
+            let r = v.get("result").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            log_action(&state.config, "CROWDSEC", &addr, &format!("allowlist + ban-ignore: {} ({})", desc, r));
+            let extra = if notes.is_empty() { String::new() } else { format!(" — {}", notes.join("; ")) };
+            reply(StatusCode::OK, true, format!("{}: in allowlist, ban tolti{}", addr, extra))
+        }
+        Err(e) => reply(StatusCode::BAD_GATEWAY, false, e),
+    }
+}
+
+async fn cs_allow_remove(State(state): State<AppState>, Path(ip): Path<String>) -> Response {
+    let addr = match parse_ip(&ip) {
+        Ok(a) => a.to_string(),
+        Err(e) => return reply(StatusCode::BAD_REQUEST, false, e),
+    };
+    match run_crowdsec(&state, vec!["allow-remove".into(), addr.clone()]).await {
+        Ok((_, notes)) => {
+            log_action(&state.config, "CROWDSEC", &addr, "tolto da allowlist e ban-ignore");
+            let extra = if notes.is_empty() { String::new() } else { format!(" — {}", notes.join("; ")) };
+            reply(StatusCode::OK, true, format!("{}: tolto dall'allowlist{}", addr, extra))
+        }
+        Err(e) => reply(StatusCode::BAD_GATEWAY, false, e),
+    }
+}
+
 // ── Handler Sistema ───────────────────────────────────────────────
 async fn haproxy_reload(
     State(state): State<AppState>,
@@ -1423,6 +1609,14 @@ async fn main() {
         .route("/api/certs",               get(get_certs))
         .route("/api/certs",               post(add_cert))
         .route("/api/certs/{file}",        delete(delete_cert))
+        // CrowdSec
+        .route("/api/crowdsec/decisions",  get(cs_decisions))
+        .route("/api/crowdsec/alerts",     get(cs_alerts))
+        .route("/api/crowdsec/allowlist",  get(cs_allowlist))
+        .route("/api/crowdsec/check/{ip}", get(cs_check))
+        .route("/api/crowdsec/unban",      post(cs_unban))
+        .route("/api/crowdsec/allow",      post(cs_allow_add))
+        .route("/api/crowdsec/allow/{ip}", delete(cs_allow_remove))
         // Sistema
         .route("/api/haproxy/reload",      post(haproxy_reload))
         .route("/api/haproxy/status",      get(haproxy_status))

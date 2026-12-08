@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+# =============================================
+# /usr/local/sbin/crowdsec-panel (root:root 0755) — sul server della LAPI
+# CrowdSec centrale (server1, container "crowdsec").
+#
+# Unico comando permesso alla chiave SSH di haproxy-manager (authorized_keys:
+#   command="/usr/local/sbin/crowdsec-panel",restrict ssh-ed25519 … haproxy-manager-crowdsec
+# ): il comando richiesto arriva in SSH_ORIGINAL_COMMAND e qui viene
+# controllato; non si esegue mai altro che cscli con argomenti fissi.
+#
+#   decisions                ban attivi della LAPI (senza le liste della community)
+#   alerts                   avvisi conservati (al massimo 5000) con conteggi
+#   allowlist                voci dell'allowlist "amministratori"
+#   check <ip>               decisioni (anche community), avvisi, allowlist per un IP
+#   unban <ip>               toglie le decisioni sull'IP
+#   allow-add <ip> <b64>     IP nell'allowlist (descrizione in base64 URL-safe);
+#                            CrowdSec toglie da sé le decisioni sull'IP
+#   allow-remove <ip>        toglie l'IP dall'allowlist
+#
+# Prima di ogni modifica: copia dell'allowlist in /var/backups/crowdsec-panel.
+# Output: JSON su stdout; errori su stderr con uscita diversa da 0.
+# =============================================
+import base64
+import csv
+import datetime
+import io
+import ipaddress
+import json
+import os
+import re
+import subprocess
+import sys
+
+CONTAINER = "crowdsec"
+ALLOWLIST = "amministratori"
+BACKUPS = "/var/backups/crowdsec-panel"
+KEEP_BACKUPS = 100
+
+
+def fail(msg, code=2):
+    print(msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def cscli(*args, check=True):
+    p = subprocess.run(
+        ["docker", "exec", CONTAINER, "cscli", *args],
+        capture_output=True, text=True, timeout=120,
+    )
+    if check and p.returncode != 0:
+        fail("cscli " + " ".join(args[:2]) + ": " + (p.stderr.strip() or "errore")[:400], 1)
+    return p.stdout
+
+
+def rows(raw):
+    return list(csv.DictReader(io.StringIO(raw)))
+
+
+def valid_ip(s):
+    try:
+        ip = ipaddress.ip_address(s)
+    except ValueError:
+        fail("Indirizzo IP non valido")
+    if not ip.is_global:
+        fail("Solo indirizzi pubblici")
+    return str(ip)
+
+
+def decision_view(r):
+    return {
+        "id": r.get("id"),
+        "origin": r.get("source"),
+        "ip": (r.get("ip") or "").split(":", 1)[-1],
+        "scenario": r.get("reason"),
+        "action": r.get("action"),
+        "country": r.get("country"),
+        "as": r.get("as"),
+        "events": r.get("events_count"),
+        "expires": r.get("expiration"),
+        "alert_id": r.get("alert_id"),
+    }
+
+
+def alert_view(r):
+    return {
+        "id": r.get("id"),
+        "ip": r.get("value"),
+        "scenario": r.get("reason"),
+        "country": r.get("country"),
+        "as": r.get("as"),
+        "decisions": r.get("decisions"),
+        "time": r.get("created_at"),
+    }
+
+
+def allowlist_items():
+    data = json.loads(cscli("allowlists", "inspect", ALLOWLIST, "-o", "json") or "{}")
+    return [
+        {"value": i.get("value"), "description": i.get("description", ""), "created": i.get("created_at", "")}
+        for i in data.get("items") or []
+    ]
+
+
+def backup(tag):
+    os.makedirs(BACKUPS, mode=0o700, exist_ok=True)
+    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    path = os.path.join(BACKUPS, f"{ts}-{tag}-{ALLOWLIST}.json")
+    with open(path, "w") as f:
+        f.write(cscli("allowlists", "inspect", ALLOWLIST, "-o", "json"))
+    old = sorted(x for x in os.listdir(BACKUPS) if x.endswith(".json"))
+    for x in old[:-KEEP_BACKUPS]:
+        os.remove(os.path.join(BACKUPS, x))
+    return path
+
+
+def out(obj):
+    json.dump(obj, sys.stdout, ensure_ascii=False)
+    sys.stdout.write("\n")
+
+
+cmd = os.environ.get("SSH_ORIGINAL_COMMAND", " ".join(sys.argv[1:])).split()
+if not cmd:
+    fail("nessun comando")
+op, args = cmd[0], cmd[1:]
+
+if op == "decisions" and not args:
+    out([decision_view(r) for r in rows(cscli("decisions", "list", "-o", "raw", "-l", "0"))])
+
+elif op == "alerts" and not args:
+    alerts = [alert_view(r) for r in rows(cscli("alerts", "list", "-o", "raw", "-l", "0"))]
+    by_scenario = {}
+    for a in alerts:
+        s = by_scenario.setdefault(a["scenario"], {"scenario": a["scenario"], "alerts": 0, "bans": 0, "ips": set()})
+        s["alerts"] += 1
+        s["bans"] += 1 if (a["decisions"] or "").startswith("ban") else 0
+        s["ips"].add(a["ip"])
+    stats = sorted(
+        ({**s, "ips": len(s["ips"])} for s in by_scenario.values()),
+        key=lambda s: -s["alerts"],
+    )
+    times = [a["time"] for a in alerts if a["time"]]
+    out({
+        "count": len(alerts),
+        "from": min(times) if times else None,
+        "to": max(times) if times else None,
+        "by_scenario": stats,
+        "recent": alerts[:300],
+    })
+
+elif op == "allowlist" and not args:
+    out(allowlist_items())
+
+elif op == "check" and len(args) == 1:
+    ip = valid_ip(args[0])
+    decisions = [decision_view(r) for r in rows(cscli("decisions", "list", "-a", "-i", ip, "-o", "raw", "-l", "0"))]
+    alerts = [alert_view(r) for r in rows(cscli("alerts", "list", "-i", ip, "-o", "raw", "-l", "20"))]
+    chk = cscli("allowlists", "check", ip, check=False).strip()
+    allowed = " is allowlisted" in chk
+    out({"ip": ip, "decisions": decisions, "alerts": alerts, "allowlisted": allowed, "allowlist_info": chk if allowed else ""})
+
+elif op == "unban" and len(args) == 1:
+    ip = valid_ip(args[0])
+    res = cscli("decisions", "delete", "-i", ip, check=False)
+    out({"ip": ip, "result": res.strip()})
+
+elif op == "allow-add" and len(args) == 2:
+    ip = valid_ip(args[0])
+    try:
+        desc = base64.urlsafe_b64decode(args[1].encode()).decode("utf-8").strip()
+    except Exception:
+        fail("Descrizione non valida")
+    if not re.fullmatch(r"[\w .,:;()/'+@-]{1,100}", desc):
+        fail("Descrizione non valida: lettere, cifre, spazi e . , : ; ( ) / ' + @ - (max 100)")
+    if any(i["value"] == ip for i in allowlist_items()):
+        out({"ip": ip, "result": "già nell'allowlist", "backup": None})
+        sys.exit(0)
+    path = backup("add")
+    res = cscli("allowlists", "add", ALLOWLIST, ip, "-d", desc)
+    # Per sicurezza: le decisioni rimaste sull'IP (l'aggiunta di solito le toglie già)
+    cscli("decisions", "delete", "-i", ip, check=False)
+    out({"ip": ip, "result": res.strip(), "backup": path})
+
+elif op == "allow-remove" and len(args) == 1:
+    ip = valid_ip(args[0])
+    if not any(i["value"] == ip for i in allowlist_items()):
+        fail("L'IP non è nell'allowlist " + ALLOWLIST, 3)
+    path = backup("remove")
+    res = cscli("allowlists", "remove", ALLOWLIST, ip)
+    out({"ip": ip, "result": res.strip(), "backup": path})
+
+else:
+    fail("comando non permesso")

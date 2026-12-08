@@ -79,6 +79,16 @@
   .hist-main { flex: 1; }
   .hist-changes { color: var(--text2); font-family: monospace; font-size: 12px; }
   .hist-undone { opacity: 0.5; }
+  .cs-title { font-size: 14px; font-weight: 600; margin: 22px 0 12px; }
+  .cs-title:first-child { margin-top: 0; }
+  .cs-muted { color: var(--text2); font-weight: normal; font-size: 13px; }
+  .cs-note { font-size: 12px; color: #888; margin-top: -8px; margin-bottom: 12px; }
+  .cs-check { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text2); cursor: pointer; }
+  .cs-box { background: var(--bg3); border: 1px solid var(--border); border-radius: 6px; padding: 14px 16px; margin-bottom: 8px; font-size: 14px; line-height: 1.7; }
+  .cs-box.bad { border-color: var(--red); } .cs-box.good { border-color: var(--green); }
+  .cs-yes { color: var(--red); font-weight: 600; } .cs-no { color: var(--green); font-weight: 600; }
+  .cs-ip { font-family: monospace; font-size: 13px; }
+  .cs-dim td { opacity: 0.55; }
 </style>
 </head>
 <body>
@@ -223,6 +233,58 @@
       </div>
     </div>
 
+    <div class="panel" id="crowdsec-panel">
+      <div class="panel-header">
+        <h2>🛡️ CrowdSec (LAPI centrale su server1)</h2>
+        <button class="btn btn-ghost btn-sm" onclick="loadCrowdsec()">↻ Aggiorna</button>
+      </div>
+      <div class="panel-body">
+        <h3 class="cs-title">Sono bannato?</h3>
+        <div class="form-row">
+          <input type="text" id="cs-ip" placeholder="IP da controllare" style="width:260px"
+                 onkeydown="if(event.key==='Enter')csCheck()">
+          <button class="btn btn-primary" onclick="csCheck()">Controlla</button>
+          <button class="btn btn-ghost" onclick="csMyIp(true)" title="IP pubblico di questo PC, letto da Cloudflare (cdn-cgi/trace)">📍 Il mio IP</button>
+        </div>
+        <div id="cs-check-result" class="cs-box" style="display:none"></div>
+
+        <h3 class="cs-title">Ban attivi <span id="cs-dec-count" class="cs-muted"></span></h3>
+        <div class="search-bar">
+          <input type="text" id="cs-dec-search" placeholder="🔍 IP, scenario, paese, AS…" oninput="csRenderDecisions()">
+          <label class="cs-check"><input type="checkbox" id="cs-dec-web" checked onchange="csRenderDecisions()"> solo quelli che bloccano i siti</label>
+        </div>
+        <div class="table-wrap" style="max-height:420px;overflow-y:auto">
+          <table>
+            <thead><tr><th>IP</th><th>Scenario</th><th>Paese</th><th>AS</th><th>Eventi</th><th>Scade tra</th><th>Azioni</th></tr></thead>
+            <tbody id="cs-dec-table"><tr><td colspan="7" class="cs-muted">Caricamento…</td></tr></tbody>
+          </table>
+        </div>
+
+        <h3 class="cs-title">Allowlist «amministratori» <span id="cs-allow-count" class="cs-muted"></span></h3>
+        <div class="form-row">
+          <input type="text" id="cs-allow-ip" placeholder="IP" style="width:220px">
+          <input class="grow" type="text" id="cs-allow-desc" placeholder="descrizione, es. postazione ufficio" maxlength="100"
+                 onkeydown="if(event.key==='Enter')csAllowFromForm()">
+          <button class="btn btn-primary" onclick="csAllowFromForm()">Aggiungi</button>
+        </div>
+        <div class="cs-note">Aggiunge l'IP all'allowlist CrowdSec e a <code>ban-ignore.lst</code> (master e slave) e toglie i ban che ha. Copia prima di ogni modifica.</div>
+        <div class="table-wrap" style="max-height:320px;overflow-y:auto">
+          <table>
+            <thead><tr><th>IP</th><th>Descrizione</th><th>Aggiunto</th><th>ban-ignore.lst</th><th>Azioni</th></tr></thead>
+            <tbody id="cs-allow-table"></tbody>
+          </table>
+        </div>
+        <details style="margin-top:10px">
+          <summary class="cs-muted" style="cursor:pointer">Tutte le voci di ban-ignore.lst (<span id="cs-bi-count">-</span>)</summary>
+          <div id="cs-bi-list" class="log-list" style="margin-top:8px"></div>
+        </details>
+
+        <h3 class="cs-title">Avvisi <span id="cs-alert-period" class="cs-muted"></span></h3>
+        <div id="cs-alerts"><button class="btn btn-ghost btn-sm" onclick="csLoadAlerts()">Carica avvisi</button>
+          <span class="cs-muted" style="font-size:12px;margin-left:8px">CrowdSec ne conserva al massimo 5000 (poche ore)</span></div>
+      </div>
+    </div>
+
     <div class="panel">
       <div class="panel-header">
         <h2>🕘 Storico modifiche</h2>
@@ -312,6 +374,9 @@ async function init() {
   await loadLogs();
   await loadCerts();
   await checkStatus();
+  // CrowdSec in background: la LAPI risponde in qualche secondo
+  loadCrowdsec();
+  if (!document.getElementById('cs-ip').value) csMyIp(true);
   // una sola volta, anche dopo logout e nuovo login; da sloggati non chiamano le API
   if (!timersStarted) {
     timersStarted = true;
@@ -676,6 +741,192 @@ async function deleteCert(file) {
 }
 
 function refresh() { loadDomains(); loadHistory(); loadLogs(); loadCerts(); }
+
+// ── CrowdSec ─────────────────────────────────────────────────────
+// Decisioni locali di questi scenari non arrivano a HAProxy (il bouncer le
+// salta: posta e ssh possono colpire clienti veri)
+const CS_SKIP_WEB = ['postfix', 'dovecot', 'ssh'];
+let csDecisions = [], csAllow = {crowdsec: [], ban_ignore: []};
+
+function csBlocksWeb(d) {
+  return d.origin !== 'crowdsec' || !CS_SKIP_WEB.some(s => (d.scenario || '').includes(s));
+}
+function csShortScenario(s) { return (s || '').replace(/^crowdsecurity\//, ''); }
+function csDate(s) { return s ? String(s).replace('T', ' ').replace(/\..*$/, '').replace('Z', '') : '-'; }
+
+async function loadCrowdsec() {
+  await Promise.all([csLoadDecisions(), csLoadAllowlist()]);
+}
+
+// IP pubblico di questo PC: Cloudflare risponde con CORS aperto
+async function csMyIp(check) {
+  try {
+    const t = await (await fetch('https://www.cloudflare.com/cdn-cgi/trace', {cache: 'no-store'})).text();
+    const m = t.match(/^ip=(.+)$/m);
+    if (!m) throw new Error('risposta senza ip');
+    document.getElementById('cs-ip').value = m[1].trim();
+    if (check) csCheck();
+  } catch (e) { toast('IP pubblico non rilevato: ' + e.message, 'error'); }
+}
+
+async function csCheck() {
+  const ip = document.getElementById('cs-ip').value.trim();
+  if (!ip) return toast('Inserisci un IP', 'error');
+  const box = document.getElementById('cs-check-result');
+  box.style.display = 'block'; box.className = 'cs-box'; box.textContent = 'Controllo in corso…';
+  const res = await api('/api/crowdsec/check/' + encodeURIComponent(ip));
+  if (!res.success) { box.className = 'cs-box bad'; box.textContent = res.message || 'Errore'; return; }
+  const d = res.data;
+  const banned = d.haproxy_blocked || d.decisions.some(csBlocksWeb);
+  box.className = 'cs-box ' + (banned ? 'bad' : 'good');
+  const yn = (v, yes = 'sì', no = 'no') => v ? `<span class="cs-yes">${yes}</span>` : `<span class="cs-no">${no}</span>`;
+  const decs = d.decisions.length
+    ? d.decisions.map(x => `<div>• <b>${esc(csShortScenario(x.scenario))}</b> (${esc(x.origin)}, ${esc(x.action)}), scade tra ${esc(x.expires)}${csBlocksWeb(x) ? '' : ' — <i>non blocca i siti</i>'}</div>`).join('')
+    : '<div class="cs-muted">nessuna decisione</div>';
+  const bi = d.ban_ignore.length ? d.ban_ignore.map(e => `<code>${esc(e.value)}</code> <span class="cs-muted">${esc(e.comment)}</span>`).join(', ') : '';
+  const alerts = d.alerts.length
+    ? `<div class="cs-muted" style="margin-top:6px">Ultimi avvisi: ${d.alerts.slice(0, 5).map(a => `${esc(csShortScenario(a.scenario))} ${esc(csDate(a.time))}`).join(' · ')}</div>` : '';
+  box.innerHTML = `
+    <div><span class="cs-ip">${esc(d.ip)}</span></div>
+    <div>Bloccato ora da HAProxy (master): ${yn(d.haproxy_blocked)}</div>
+    <div>Decisioni CrowdSec: ${decs}</div>
+    <div>Allowlist CrowdSec: ${d.allowlisted ? '<span class="cs-no">sì</span> <span class="cs-muted">' + esc(d.allowlist_info) + '</span>' : 'no'}</div>
+    <div>ban-ignore.lst: ${bi ? '<span class="cs-no">sì</span> ' + bi : 'no'}</div>
+    ${alerts}
+    <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">
+      ${d.decisions.length ? `<button class="btn btn-warning btn-sm" onclick="csUnban('${esc(d.ip)}')">Sblocca</button>` : ''}
+      ${d.allowlisted ? '' : `<button class="btn btn-success btn-sm" onclick="csAllowPrompt('${esc(d.ip)}')">Sblocca + allowlist</button>`}
+    </div>`;
+}
+
+async function csLoadDecisions() {
+  const res = await api('/api/crowdsec/decisions');
+  if (!res.success) {
+    document.getElementById('cs-dec-table').innerHTML = `<tr><td colspan="7" style="color:var(--red)">${esc(res.message || 'Errore')}</td></tr>`;
+    return;
+  }
+  csDecisions = res.data || [];
+  csRenderDecisions();
+}
+
+function csRenderDecisions() {
+  const q = document.getElementById('cs-dec-search').value.trim().toLowerCase();
+  const webOnly = document.getElementById('cs-dec-web').checked;
+  const list = csDecisions.filter(d =>
+    (!webOnly || csBlocksWeb(d)) &&
+    (!q || [d.ip, d.scenario, d.country, d.as].some(v => (v || '').toLowerCase().includes(q))));
+  const web = csDecisions.filter(csBlocksWeb).length;
+  document.getElementById('cs-dec-count').textContent = `— ${csDecisions.length} in tutto, ${web} bloccano i siti`;
+  const shown = list.slice(0, 300);
+  document.getElementById('cs-dec-table').innerHTML = shown.length ? shown.map(d => `
+    <tr class="${csBlocksWeb(d) ? '' : 'cs-dim'}">
+      <td class="cs-ip">${esc(d.ip)}</td>
+      <td title="${esc(d.scenario)}">${esc(csShortScenario(d.scenario))}</td>
+      <td>${esc(d.country || '')}</td>
+      <td style="font-size:12px">${esc(d.as || '')}</td>
+      <td>${esc(d.events || '')}</td>
+      <td style="white-space:nowrap">${esc(d.expires || '')}</td>
+      <td style="white-space:nowrap">
+        <button class="btn btn-warning btn-sm" onclick="csUnban('${esc(d.ip)}')">Sblocca</button>
+        <button class="btn btn-ghost btn-sm" title="Sblocca e metti in allowlist" onclick="csAllowPrompt('${esc(d.ip)}')">+ Allowlist</button>
+      </td></tr>`).join('')
+    + (list.length > shown.length ? `<tr><td colspan="7" class="cs-muted">… altri ${list.length - shown.length}: restringi la ricerca</td></tr>` : '')
+    : '<tr><td colspan="7" class="cs-muted">Nessun ban</td></tr>';
+}
+
+async function csLoadAllowlist() {
+  const res = await api('/api/crowdsec/allowlist');
+  if (!res.success) {
+    document.getElementById('cs-allow-table').innerHTML = `<tr><td colspan="5" style="color:var(--red)">${esc(res.message || 'Errore')}</td></tr>`;
+    return;
+  }
+  csAllow = res.data;
+  const bi = csAllow.ban_ignore || [];
+  const inBi = ip => bi.some(e => e.value === ip || e.value === ip + '/32' || e.value === ip + '/128');
+  const items = (csAllow.crowdsec || []).slice().sort((a, b) => (b.created || '').localeCompare(a.created || ''));
+  document.getElementById('cs-allow-count').textContent = `— ${items.length} voci`;
+  document.getElementById('cs-allow-table').innerHTML = items.map(i => `
+    <tr>
+      <td class="cs-ip">${esc(i.value)}</td>
+      <td>${esc(i.description || '')}</td>
+      <td style="white-space:nowrap">${esc(csDate(i.created))}</td>
+      <td>${inBi(i.value) ? '<span class="cs-no">sì</span>' : '<span class="cs-muted">no</span>'}</td>
+      <td><button class="btn btn-danger btn-sm" title="Togli da allowlist e ban-ignore.lst" onclick="csAllowRemove('${esc(i.value)}')">✕</button></td>
+    </tr>`).join('');
+  document.getElementById('cs-bi-count').textContent = bi.length;
+  document.getElementById('cs-bi-list').innerHTML = bi.map(e =>
+    `<div><code>${esc(e.value)}</code> <span>${esc(e.comment)}</span></div>`).join('');
+}
+
+async function csUnban(ip) {
+  if (!confirm(`Togliere i ban CrowdSec su ${ip}?`)) return;
+  const res = await api('/api/crowdsec/unban', 'POST', {ip});
+  toast(res.message, res.success ? 'success' : 'error');
+  if (res.success) { csAfterChange(ip); }
+}
+
+function csAllowPrompt(ip) {
+  const today = new Date().toLocaleDateString('it-IT');
+  const desc = prompt(`Allowlist per ${ip}: descrizione`, `postazione (${today})`);
+  if (desc === null) return;
+  csAllowAdd(ip, desc);
+}
+
+function csAllowFromForm() {
+  const ip = document.getElementById('cs-allow-ip').value.trim();
+  const desc = document.getElementById('cs-allow-desc').value.trim();
+  if (!ip || !desc) return toast('Inserisci IP e descrizione', 'error');
+  if (!confirm(`Mettere ${ip} in allowlist (CrowdSec e ban-ignore.lst)?`)) return;
+  csAllowAdd(ip, desc).then(ok => { if (ok) { document.getElementById('cs-allow-ip').value = ''; document.getElementById('cs-allow-desc').value = ''; } });
+}
+
+async function csAllowAdd(ip, description) {
+  description = (description || '').trim();
+  if (!description) { toast('Descrizione obbligatoria', 'error'); return false; }
+  toast(`${ip}: aggiunta in corso…`, 'success');
+  const res = await api('/api/crowdsec/allow', 'POST', {ip, description});
+  toast(res.message, res.success ? 'success' : 'error');
+  if (res.success) csAfterChange(ip);
+  return res.success;
+}
+
+async function csAllowRemove(ip) {
+  if (!confirm(`Togliere ${ip} dall'allowlist CrowdSec e da ban-ignore.lst?`)) return;
+  const res = await api('/api/crowdsec/allow/' + encodeURIComponent(ip), 'DELETE');
+  toast(res.message, res.success ? 'success' : 'error');
+  if (res.success) csAfterChange(ip);
+}
+
+function csAfterChange(ip) {
+  loadCrowdsec(); loadLogs();
+  if (document.getElementById('cs-ip').value.trim() === ip) csCheck();
+}
+
+async function csLoadAlerts() {
+  const el = document.getElementById('cs-alerts');
+  el.innerHTML = '<span class="cs-muted">Caricamento…</span>';
+  const res = await api('/api/crowdsec/alerts');
+  if (!res.success) { el.innerHTML = `<span style="color:var(--red)">${esc(res.message || 'Errore')}</span>`; return; }
+  const a = res.data;
+  document.getElementById('cs-alert-period').textContent = `— ${a.count} dal ${csDate(a.from)} al ${csDate(a.to)} (UTC)`;
+  el.innerHTML = `
+    <div class="table-wrap"><table>
+      <thead><tr><th>Scenario</th><th>Avvisi</th><th>Con ban</th><th>IP distinti</th><th>Siti</th></tr></thead>
+      <tbody>${a.by_scenario.map(s => `<tr>
+        <td title="${esc(s.scenario)}">${esc(csShortScenario(s.scenario))}</td>
+        <td>${s.alerts}</td><td>${s.bans}</td><td>${s.ips}</td>
+        <td>${CS_SKIP_WEB.some(k => (s.scenario || '').includes(k)) ? '<span class="cs-muted">no</span>' : 'sì'}</td></tr>`).join('')}</tbody>
+    </table></div>
+    <details style="margin-top:10px"><summary class="cs-muted" style="cursor:pointer">Ultimi ${a.recent.length} avvisi</summary>
+      <div class="table-wrap" style="max-height:360px;overflow-y:auto"><table>
+        <thead><tr><th>Ora (UTC)</th><th>IP</th><th>Scenario</th><th>Paese</th><th>AS</th><th>Decisione</th></tr></thead>
+        <tbody>${a.recent.map(r => `<tr>
+          <td style="white-space:nowrap">${esc(csDate(r.time))}</td><td class="cs-ip">${esc(r.ip)}</td>
+          <td>${esc(csShortScenario(r.scenario))}</td><td>${esc(r.country || '')}</td>
+          <td style="font-size:12px">${esc(r.as || '')}</td><td>${esc(r.decisions || '')}</td></tr>`).join('')}</tbody>
+      </table></div></details>
+    <div style="margin-top:8px"><button class="btn btn-ghost btn-sm" onclick="csLoadAlerts()">↻ Ricarica avvisi</button></div>`;
+}
 
 function esc(s) {
   return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));

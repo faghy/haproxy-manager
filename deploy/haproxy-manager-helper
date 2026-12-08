@@ -29,6 +29,13 @@
 #                    toglie il certificato se nessun dominio delle mappe ne ha
 #                    bisogno (copia in /var/backups/haproxy/certs), reload, sync,
 #                    poi lo revoca su Cloudflare
+#   crowdsec decisions|alerts|allowlist|check <ip>|unban <ip>
+#                    LAPI CrowdSec centrale (server1) via SSH: la chiave
+#                    /root/.ssh/crowdsec-panel_ed25519 può eseguire là solo
+#                    /usr/local/sbin/crowdsec-panel. Output JSON (prima riga)
+#   crowdsec allow-add <ip> <descrizione> | allow-remove <ip>
+#                    allowlist "amministratori" di CrowdSec e ban-ignore.lst
+#                    (copia in /var/backups/haproxy/ban-ignore, sync slave)
 #
 # Per add/set-ip/remove: haproxy -c sulla copia, backup in /var/backups/haproxy,
 # reload (ripristino se fallisce), sync slave, stessa modifica nella repo.
@@ -162,6 +169,77 @@ valid_ipv4() {
     done
 }
 
+# ── CrowdSec ──────────────────────────────────────────────────────
+CS_HOST=root@10.100.0.1
+CS_KEY=/root/.ssh/crowdsec-panel_ed25519
+BAN_IGNORE=/etc/haproxy/ban-ignore.lst
+
+# IP pubblico (v4 o v6) in forma canonica su stdout, altrimenti errore
+valid_public_ip() {
+    python3 -c '
+import ipaddress, sys
+try:
+    ip = ipaddress.ip_address(sys.argv[1])
+except ValueError:
+    sys.exit("Indirizzo IP non valido")
+if not ip.is_global:
+    sys.exit("Solo indirizzi pubblici")
+print(ip)' "$1"
+}
+
+cs_remote() {
+    ssh -i "$CS_KEY" -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=yes \
+        -o IdentitiesOnly=yes "$CS_HOST" "$@"
+}
+
+# ban-ignore.lst: HAProxy (bouncer CrowdSec e haproxy-ban) non blocca mai queste reti.
+# Copia in $BACKUPS/ban-ignore prima di ogni modifica, poi sync verso lo slave
+ban_ignore_edit() {  # ban_ignore_edit add|remove <ip> [descrizione]
+    exec 7>/run/lock/ban-ignore.lock; flock 7
+    install -d -m 0700 "$BACKUPS/ban-ignore"
+    cp -a "$BAN_IGNORE" "$BACKUPS/ban-ignore/ban-ignore.lst.$(date +%Y%m%d-%H%M%S)"
+    ls -1t "$BACKUPS/ban-ignore"/ban-ignore.lst.* | tail -n +51 | xargs -r rm -f
+    local tmp
+    tmp=$(mktemp /etc/haproxy/.ban-ignore.lst.XXXXXX)
+    cp -a "$BAN_IGNORE" "$tmp"
+    python3 - "$tmp" "$@" <<'EOF'
+import sys, datetime
+path, op, ip = sys.argv[1:4]
+lines = open(path).read().splitlines()
+same = {ip, ip + "/32", ip + "/128"}
+idx = [i for i, l in enumerate(lines) if l.strip() in same]
+if op == "add":
+    if idx:
+        print(f"ban-ignore.lst: {ip} già presente")
+        sys.exit(0)
+    desc = sys.argv[4]
+    suffix = "/128" if ":" in ip else "/32"
+    lines += [f"# haproxy-manager {datetime.date.today():%d/%m/%Y}: {desc}", ip + suffix]
+    print(f"ban-ignore.lst: aggiunto {ip}")
+else:
+    if not idx:
+        print(f"ban-ignore.lst: {ip} non presente")
+        sys.exit(0)
+    drop = set(idx)
+    # anche il commento sopra, se l'ha scritto haproxy-manager
+    for i in idx:
+        if i > 0 and lines[i - 1].startswith("# haproxy-manager "):
+            drop.add(i - 1)
+    lines = [l for i, l in enumerate(lines) if i not in drop]
+    print(f"ban-ignore.lst: tolto {ip}")
+open(path, "w").write("\n".join(lines) + "\n")
+EOF
+    if cmp -s "$tmp" "$BAN_IGNORE"; then
+        rm -f "$tmp"
+    else
+        mv "$tmp" "$BAN_IGNORE"
+        sync_slave
+    fi
+    exec 7>&-
+}
+ban_ignore_add()    { ban_ignore_edit add "$1" "$2"; }
+ban_ignore_remove() { ban_ignore_edit remove "$1"; }
+
 case "${1:-}" in
     check)
         haproxy -c -q -f "$CFG"
@@ -280,11 +358,13 @@ case "${1:-}" in
         # Cloudflare impiega qualche secondo a presentare il certificato
         sleep 30
         exec 8>/run/lock/haproxy-cfg.lock; flock 8
+        # due aop-enable in parallelo (es. doppio evento Plesk): ricontrolla sotto il lock
+        if grep -qx "$ZONE" "$LIST"; then exec 8>&-; echo "$ZONE: già nell'elenco (aggiunta in parallelo)"; exit 0; fi
         echo "$ZONE" >> "$LIST"
         haproxy -c -q -f "$CFG" >&2 && systemctl reload haproxy
         exec 8>&-
         sleep 5
-        C=$(curl -s -o /dev/null -w "%{http_code}" --max-time 20 "https://$D/?aop-check=$(date +%s)")
+        C=$(curl -s -o /dev/null -w "%{http_code}" --max-time 20 "https://$D/?aop-check=$(date +%s)" || true)
         if [[ "$C" =~ ^(2|3)[0-9][0-9]$ ]]; then
             sync_slave
             echo "$ZONE: Authenticated Origin Pulls attivo (verifica $D: $C)"
@@ -317,8 +397,41 @@ case "${1:-}" in
         echo "tolto da HAProxy (copia in $BAK)"
         python3 "$CFCERTS" revoke "$BAK" || echo "attenzione: revoca su Cloudflare non riuscita"
         ;;
+    crowdsec)
+        # LAPI CrowdSec centrale via SSH con chiave dedicata, che sul server
+        # può eseguire solo /usr/local/sbin/crowdsec-panel (deploy/crowdsec-panel)
+        S="${2:-}"
+        case "$S" in
+            decisions|alerts|allowlist)
+                [ $# -eq 2 ] || { echo "argomenti in più" >&2; exit 2; }
+                cs_remote "$S"
+                ;;
+            check|unban)
+                IP=$(valid_public_ip "${3:-}")
+                cs_remote "$S" "$IP"
+                ;;
+            allow-add)
+                IP=$(valid_public_ip "${3:-}")
+                DESC="${4:-}"
+                [ -n "$DESC" ] && [ ${#DESC} -le 100 ] && [[ "$DESC" != *$'\n'* ]] ||
+                    { echo "Descrizione mancante o troppo lunga (max 100)" >&2; exit 2; }
+                B64=$(printf '%s' "$DESC" | base64 -w0 | tr '+/' '-_')
+                cs_remote allow-add "$IP" "$B64"
+                ban_ignore_add "$IP" "$DESC"
+                ;;
+            allow-remove)
+                IP=$(valid_public_ip "${3:-}")
+                cs_remote allow-remove "$IP"
+                ban_ignore_remove "$IP"
+                ;;
+            *)
+                echo "uso: $0 crowdsec decisions|alerts|allowlist|check <ip>|unban <ip>|allow-add <ip> <descrizione>|allow-remove <ip>" >&2
+                exit 2
+                ;;
+        esac
+        ;;
     *)
-        echo "uso: $0 check|reload|purge <dominio>|certs|certs-detail|add-backend <nome> <ip>|set-backend-ip <nome> <ip>|remove-backend <nome>|cert-create <dominio>|aop-enable <dominio>|cert-remove <file.pem>" >&2
+        echo "uso: $0 check|reload|purge <dominio>|certs|certs-detail|add-backend <nome> <ip>|set-backend-ip <nome> <ip>|remove-backend <nome>|cert-create <dominio>|aop-enable <dominio>|cert-remove <file.pem>|crowdsec …" >&2
         exit 2
         ;;
 esac
