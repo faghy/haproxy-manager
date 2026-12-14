@@ -18,7 +18,7 @@
 #                       in /etc/haproxy/aop/ca.pem) se manca, aspetta che sia
 #                       attivo, accende l'impostazione; stampa "AOP <zona>"
 #
-# Segreti: /root/.cloudflare.env (CF_API_TOKEN, CF_ORIGIN_CA_KEY, come sui
+# Segreti: /root/.cloudflare.env (CF_API_TOKEN, anche per la Origin CA; come sui
 # Plesk; scripts/rotate-cloudflare-env.sh nella repo di configurazione).
 # Informazioni su stdout; errori su stderr con uscita 1.
 # =============================================
@@ -56,8 +56,8 @@ def secrets():
                 env[m.group(1)] = m.group(2)
     except OSError:
         die(f"Credenziali Cloudflare mancanti: {ENV_FILE}")
-    if not env.get("CF_API_TOKEN") or not env.get("CF_ORIGIN_CA_KEY"):
-        die(f"CF_API_TOKEN o CF_ORIGIN_CA_KEY non impostati in {ENV_FILE}")
+    if not env.get("CF_API_TOKEN"):
+        die(f"CF_API_TOKEN non impostato in {ENV_FILE}")
     return env
 
 
@@ -154,7 +154,7 @@ def cmd_create(domain):
                            capture_output=True, text=True)
         if r.returncode:
             die(f"openssl: {r.stderr.strip()}")
-        res = call("POST", "/certificates", service_key=env["CF_ORIGIN_CA_KEY"], body={
+        res = call("POST", "/certificates", token=env["CF_API_TOKEN"], body={
             "hostnames": [name, f"*.{name}"],
             "requested_validity": 5475,
             "request_type": "origin-rsa",
@@ -204,10 +204,10 @@ def cmd_revoke(path):
         die(f"{name}: nessun nome nel certificato")
     _, zid = find_zone(names[0], env["CF_API_TOKEN"])
     res = call("GET", "/certificates?" + urllib.parse.urlencode({"zone_id": zid}),
-               service_key=env["CF_ORIGIN_CA_KEY"])
+               token=env["CF_API_TOKEN"])
     for c in res.get("result", []):
         if cert_body(c.get("certificate", "")) == body:
-            call("DELETE", f"/certificates/{c['id']}", service_key=env["CF_ORIGIN_CA_KEY"])
+            call("DELETE", f"/certificates/{c['id']}", token=env["CF_API_TOKEN"])
             print(f"revocato su Cloudflare ({c['id']})")
             return
     print("attenzione: certificato non trovato tra quelli Origin CA della zona, non revocato")
