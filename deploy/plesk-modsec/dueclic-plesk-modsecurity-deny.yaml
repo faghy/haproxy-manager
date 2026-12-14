@@ -1,0 +1,30 @@
+# =============================================
+# /etc/crowdsec/scenarios/dueclic-plesk-modsecurity-deny.yaml
+# Scenario locale (non dell'hub): installato e aggiornato da plesk-modsec-crowdsec.
+#
+# Ban dell'IP che si fa bloccare più volte da ModSecurity in poco tempo:
+# 5 «Access denied» (capacity 4 + 1) prima che il secchio si svuoti
+# (un evento ogni 2 minuti), cioè circa 5 in 10 minuti come il jail
+# plesk-modsecurity di fail2ban (maxretry 5, findtime 600). Le righe
+# «ModSecurity: Warning.» non contano: il parser prende solo «Access denied».
+# La decisione arriva alla LAPI centrale e da lì a HAProxy (crowdsec.map),
+# quindi vale per tutti i siti.
+# Una singola richiesta bloccata non basta: ModSecurity l'ha già fermata.
+# =============================================
+type: leaky
+name: dueclic/plesk-modsecurity-deny
+description: "Plesk: più richieste bloccate da ModSecurity dallo stesso IP"
+filter: "evt.Meta.log_type == 'modsecurity_deny'"
+groupby: evt.Meta.source_ip
+capacity: 4
+leakspeed: 2m
+blackhole: 5m
+labels:
+  service: http
+  confidence: 3
+  spoofable: 0
+  classification:
+    - attack.T1190
+  behavior: "http:exploit"
+  label: "Richieste bloccate da ModSecurity"
+  remediation: true

@@ -16,6 +16,10 @@
 #   allow-add <ip> <b64>     IP nell'allowlist (descrizione in base64 URL-safe);
 #                            CrowdSec toglie da sé le decisioni sull'IP
 #   allow-remove <ip>        toglie l'IP dall'allowlist
+#   modsec                   ModSecurity dei Plesk (scenario dueclic/plesk-modsecurity-deny):
+#                            stato per server, regole, siti, ultimi avvisi (storico 30 giorni)
+#   modsec-collect           solo aggiorna lo storico (timer crowdsec-panel-modsec, ogni 30 min:
+#                            la LAPI tiene al massimo 5000 avvisi, poche ore)
 #
 # Prima di ogni modifica: copia dell'allowlist in /var/backups/crowdsec-panel.
 # Output: JSON su stdout; errori su stderr con uscita diversa da 0.
@@ -113,6 +117,179 @@ def backup(tag):
     return path
 
 
+# ── ModSecurity dei Plesk (pacchetto deploy/plesk-modsec) ──────────
+MODSEC_SCENARIO = "dueclic/plesk-modsecurity-deny"
+MODSEC_PARSER = "dueclic/plesk-modsecurity"
+MODSEC_DIR = "/var/lib/crowdsec-panel"
+MODSEC_HISTORY = os.path.join(MODSEC_DIR, "modsec-alerts.json")
+MODSEC_MACHINES = os.path.join(MODSEC_DIR, "modsec-machines.json")
+MODSEC_KEEP_DAYS = 30
+MODSEC_MACHINES_TTL = 1800
+
+
+def utcnow():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def iso(dt):
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_time(s):
+    try:
+        return datetime.datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def load_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def save_json(path, obj):
+    os.makedirs(MODSEC_DIR, mode=0o700, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def modsec_compact(a):
+    """Avviso della LAPI → riga dello storico (meta del primo evento con dati)."""
+    src = a.get("source") or {}
+    meta = {}
+    rules = []
+    for ev in a.get("events") or []:
+        m = {x.get("key"): x.get("value") for x in ev.get("meta") or []}
+        if m.get("rule_id") and m["rule_id"] not in rules:
+            rules.append(m["rule_id"])
+        if m.get("rule_id") and not meta.get("rule_id"):
+            meta = m
+        elif not meta:
+            meta = m
+    host = meta.get("target_fqdn") or ""
+    if not host:
+        mpath = re.search(r"/vhosts/system/([^/]+)/logs/", meta.get("datasource_path") or "")
+        host = mpath.group(1) if mpath else ""
+    dec = (a.get("decisions") or [{}])[0]
+    return {
+        "id": a.get("id"),
+        "time": a.get("created_at"),
+        "machine": a.get("machine_id") or "",
+        "ip": src.get("value") or src.get("ip") or "",
+        "country": src.get("cn") or "",
+        "as": src.get("as_name") or "",
+        "events": a.get("events_count"),
+        "decision": (dec.get("type") or "") + (" " + dec["duration"] if dec.get("duration") else ""),
+        "host": host,
+        "uri": (meta.get("http_path") or "")[:300],
+        "rule_id": meta.get("rule_id") or "",
+        # Comodo CWAF aggiunge "||dominio|F|2" al messaggio
+        "rule_msg": re.sub(r"\|\|.*$", "", meta.get("rule_msg") or "")[:200],
+        "rules": rules[:10],
+    }
+
+
+def modsec_machines(force=False):
+    """Agent registrati nella LAPI e se hanno parser e scenario del pacchetto (cache 30 min)."""
+    cache = load_json(MODSEC_MACHINES, {})
+    age = utcnow().timestamp() - cache.get("ts", 0)
+    if not force and age < MODSEC_MACHINES_TTL and cache.get("machines"):
+        return cache["machines"]
+    machines = []
+    for m in json.loads(cscli("machines", "list", "-o", "json") or "[]"):
+        name = m.get("machineId") or ""
+        if not name or name == "localhost":
+            continue
+        parser = scenario = None
+        try:
+            hub = json.loads(cscli("machines", "inspect", name, "-H", "-o", "json", check=False) or "{}")
+            if isinstance(hub, dict) and hub:
+                parser = any(i.get("name") == MODSEC_PARSER for i in hub.get("parsers") or [])
+                scenario = any(i.get("name") == MODSEC_SCENARIO for i in hub.get("scenarios") or [])
+        except ValueError:
+            pass
+        machines.append({
+            "name": name,
+            "ip": m.get("ipAddress") or "",
+            "version": (m.get("version") or "").split("-")[0],
+            "heartbeat": m.get("last_heartbeat") or "",
+            "parser": parser,
+            "scenario": scenario,
+        })
+    save_json(MODSEC_MACHINES, {"ts": utcnow().timestamp(), "machines": machines})
+    return machines
+
+
+def modsec_collect():
+    """Avvisi dello scenario ancora nella LAPI → storico locale, potato a 30 giorni."""
+    hist = load_json(MODSEC_HISTORY, {})
+    alerts = json.loads(cscli("alerts", "list", "-s", MODSEC_SCENARIO, "-l", "0", "-o", "json") or "[]") or []
+    for a in alerts:
+        if a.get("id") is not None:
+            hist[str(a["id"])] = modsec_compact(a)
+    limit = utcnow() - datetime.timedelta(days=MODSEC_KEEP_DAYS)
+    hist = {k: v for k, v in hist.items() if (parse_time(v.get("time")) or utcnow()) >= limit}
+    save_json(MODSEC_HISTORY, hist)
+    return hist
+
+
+def modsec_report():
+    hist = modsec_collect()
+    machines = modsec_machines()
+    now = utcnow()
+    rows_ = sorted(hist.values(), key=lambda r: r.get("time") or "", reverse=True)
+
+    def since(r, hours):
+        t = parse_time(r.get("time"))
+        return t is not None and t >= now - datetime.timedelta(hours=hours)
+
+    servers = []
+    names = [m["name"] for m in machines] + sorted({r["machine"] for r in rows_} - {m["name"] for m in machines})
+    by_name = {m["name"]: m for m in machines}
+    for name in names:
+        mine = [r for r in rows_ if r["machine"] == name]
+        servers.append({
+            **by_name.get(name, {"name": name, "ip": "", "version": "", "heartbeat": "", "parser": None, "scenario": None}),
+            "alerts_24h": sum(1 for r in mine if since(r, 24)),
+            "alerts_7d": sum(1 for r in mine if since(r, 24 * 7)),
+            "alerts_30d": len(mine),
+            "ips_30d": len({r["ip"] for r in mine}),
+            "last": mine[0]["time"] if mine else None,
+        })
+    rules, sites = {}, {}
+    for r in rows_:
+        for rid in r.get("rules") or ([r["rule_id"]] if r.get("rule_id") else []):
+            x = rules.setdefault(rid, {"id": rid, "msg": "", "alerts": 0, "ips": set()})
+            x["alerts"] += 1
+            x["ips"].add(r["ip"])
+            if rid == r.get("rule_id") and r.get("rule_msg") and not x["msg"]:
+                x["msg"] = r["rule_msg"]
+        if r.get("host"):
+            s = sites.setdefault(r["host"], {"host": r["host"], "machine": r["machine"], "alerts": 0, "ips": set()})
+            s["alerts"] += 1
+            s["ips"].add(r["ip"])
+    top = lambda d: sorted(({**v, "ips": len(v["ips"])} for v in d.values()), key=lambda v: -v["alerts"])[:25]
+    times = [r["time"] for r in rows_ if r.get("time")]
+    out({
+        "scenario": MODSEC_SCENARIO,
+        "parser": MODSEC_PARSER,
+        "keep_days": MODSEC_KEEP_DAYS,
+        "count": len(rows_),
+        "from": min(times) if times else None,
+        "to": max(times) if times else None,
+        "now": iso(now),
+        "servers": servers,
+        "rules": top(rules),
+        "sites": top(sites),
+        "recent": rows_[:300],
+    })
+
+
 def out(obj):
     json.dump(obj, sys.stdout, ensure_ascii=False)
     sys.stdout.write("\n")
@@ -187,6 +364,14 @@ elif op == "allow-remove" and len(args) == 1:
     path = backup("remove")
     res = cscli("allowlists", "remove", ALLOWLIST, ip)
     out({"ip": ip, "result": res.strip(), "backup": path})
+
+elif op == "modsec" and not args:
+    modsec_report()
+
+elif op == "modsec-collect" and not args:
+    n = len(modsec_collect())
+    modsec_machines(force=True)
+    out({"history": n})
 
 else:
     fail("comando non permesso")

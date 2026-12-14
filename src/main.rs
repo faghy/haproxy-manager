@@ -1343,6 +1343,14 @@ async fn cs_alerts(State(state): State<AppState>) -> Response {
     }
 }
 
+// ModSecurity dei Plesk: stato del pacchetto per server, regole, siti, avvisi (storico su server1)
+async fn cs_modsec(State(state): State<AppState>) -> Response {
+    match run_crowdsec(&state, vec!["modsec".into()]).await {
+        Ok((v, _)) => json_ok("modsecurity".to_string(), v),
+        Err(e) => reply(StatusCode::BAD_GATEWAY, false, e),
+    }
+}
+
 async fn cs_allowlist(State(state): State<AppState>) -> Response {
     match run_crowdsec(&state, vec!["allowlist".into()]).await {
         Ok((v, _)) => json_ok(
@@ -1612,6 +1620,7 @@ async fn main() {
         // CrowdSec
         .route("/api/crowdsec/decisions",  get(cs_decisions))
         .route("/api/crowdsec/alerts",     get(cs_alerts))
+        .route("/api/crowdsec/modsec",     get(cs_modsec))
         .route("/api/crowdsec/allowlist",  get(cs_allowlist))
         .route("/api/crowdsec/check/{ip}", get(cs_check))
         .route("/api/crowdsec/unban",      post(cs_unban))

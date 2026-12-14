@@ -29,7 +29,7 @@
 #                    toglie il certificato se nessun dominio delle mappe ne ha
 #                    bisogno (copia in /var/backups/haproxy/certs), reload, sync,
 #                    poi lo revoca su Cloudflare
-#   crowdsec decisions|alerts|allowlist|check <ip>|unban <ip>
+#   crowdsec decisions|alerts|allowlist|modsec|check <ip>|unban <ip>
 #                    LAPI CrowdSec centrale (server1) via SSH: la chiave
 #                    /root/.ssh/crowdsec-panel_ed25519 può eseguire là solo
 #                    /usr/local/sbin/crowdsec-panel. Output JSON (prima riga)
@@ -402,7 +402,7 @@ case "${1:-}" in
         # può eseguire solo /usr/local/sbin/crowdsec-panel (deploy/crowdsec-panel)
         S="${2:-}"
         case "$S" in
-            decisions|alerts|allowlist)
+            decisions|alerts|allowlist|modsec)
                 [ $# -eq 2 ] || { echo "argomenti in più" >&2; exit 2; }
                 cs_remote "$S"
                 ;;
@@ -425,7 +425,7 @@ case "${1:-}" in
                 ban_ignore_remove "$IP"
                 ;;
             *)
-                echo "uso: $0 crowdsec decisions|alerts|allowlist|check <ip>|unban <ip>|allow-add <ip> <descrizione>|allow-remove <ip>" >&2
+                echo "uso: $0 crowdsec decisions|alerts|allowlist|modsec|check <ip>|unban <ip>|allow-add <ip> <descrizione>|allow-remove <ip>" >&2
                 exit 2
                 ;;
         esac

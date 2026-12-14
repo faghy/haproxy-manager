@@ -1,0 +1,230 @@
+#!/bin/bash
+# =============================================
+# plesk-modsec-crowdsec — ModSecurity di Plesk → CrowdSec (ban su HAProxy)
+#
+# Uso (da root, sul server Plesk, dalla cartella del pacchetto):
+#   ./plesk-modsec-crowdsec check       stato, senza modificare niente
+#   ./plesk-modsec-crowdsec install     installa o aggiorna (idempotente)
+#   ./plesk-modsec-crowdsec uninstall   toglie i file del pacchetto
+#
+# Installa solo file propri sotto /etc/crowdsec, che né gli aggiornamenti
+# di Plesk né quelli di CrowdSec toccano (parser e scenario sono «locali»,
+# ignorati da `cscli hub upgrade`). Non tocca fail2ban né file di Plesk.
+#
+#   parsers/s01-parse/dueclic-plesk-modsecurity.yaml   righe «Access denied»
+#   scenarios/dueclic-plesk-modsecurity-deny.yaml      3 blocchi → ban
+#   acquis.d/plesk-modsecurity.yaml                    error_log di Apache
+#
+# install: copia in $BACKUP_ROOT/<data>-plesk-modsec-crowdsec/ (predefinito
+# /var/backups/plesk-modsec-crowdsec, si cambia con BACKUP_ROOT=…),
+# prova il parser con `cscli explain` su una riga vera del server (o
+# sull'esempio del pacchetto), controlla la configurazione (crowdsec -t)
+# e solo allora ricarica CrowdSec. Se una prova fallisce rimette i file
+# di prima e non ricarica.
+#
+# L'acquisizione rotta di /var/log/modsec_audit.log (parser dell'hub,
+# 0 righe riconosciute su Plesk) viene segnalata da `check`; install la
+# disattiva solo se sta in un file di acquis.d tutto suo.
+#
+# Lo stato di ogni server si vede in haproxy-manager, scheda CrowdSec,
+# sezione ModSecurity (dalla LAPI centrale).
+# Licenza: GPL-3.0-or-later
+# =============================================
+set -euo pipefail
+
+VERSION=1
+SRC=$(dirname "$(readlink -f "$0")")
+CS=/etc/crowdsec
+PARSER_NAME=dueclic/plesk-modsecurity
+SCEN_NAME=dueclic/plesk-modsecurity-deny
+PARSER=$CS/parsers/s01-parse/dueclic-plesk-modsecurity.yaml
+SCEN=$CS/scenarios/dueclic-plesk-modsecurity-deny.yaml
+ACQ=$CS/acquis.d/plesk-modsecurity.yaml
+VHOST_GLOB='/var/www/vhosts/system/*/logs/error_log'
+GLOBAL_LOGS=(/var/log/httpd/error_log /var/log/apache2/error.log)
+LABEL=plesk-modsecurity
+BACKUP_ROOT=${BACKUP_ROOT:-/var/backups/plesk-modsec-crowdsec}
+TAG='# plesk-modsec-crowdsec'
+
+die()  { echo "ERRORE: $*" >&2; exit 1; }
+info() { echo "• $*"; }
+warn() { echo "! $*"; }
+
+[ "$(id -u)" -eq 0 ] || die "serve root"
+command -v cscli >/dev/null || die "cscli non trovato: CrowdSec non è installato"
+
+# Acquisizione generata per questo server: vhost Plesk + error log globale
+acq_content() {
+    echo "$TAG v$VERSION — non modificare a mano: rigenerato da install"
+    echo "# error_log di Apache: righe «ModSecurity: Access denied» per $PARSER_NAME"
+    echo "filenames:"
+    echo "  - $VHOST_GLOB"
+    local f
+    for f in "${GLOBAL_LOGS[@]}"; do
+        [ -f "$f" ] && echo "  - $f"
+    done
+    echo "labels:"
+    echo "  type: $LABEL"
+}
+
+# Ultima riga «Access denied» vera sul server (le prime 200 vhost per data)
+real_sample() {
+    local files
+    files=$( { ls -1t $VHOST_GLOB 2>/dev/null | head -200; for f in "${GLOBAL_LOGS[@]}"; do [ -f "$f" ] && echo "$f"; done; } || true)
+    [ -n "$files" ] || return 0
+    # shellcheck disable=SC2086
+    grep -h 'ModSecurity: Access denied' $files 2>/dev/null | tail -1 || true
+}
+
+# Il file di acquisizione legge solo modsec_audit.log (nient'altro da salvare)?
+only_audit() {
+    ! grep -vE '^[[:space:]]*(#.*)?$|^[[:space:]]*filenames?:|^[[:space:]]*-?[[:space:]]*/var/log/modsec_audit\.log[[:space:]]*$|^[[:space:]]*labels:|^[[:space:]]*type:[[:space:]]*modsecurity[[:space:]]*$' "$1" | grep -q .
+}
+
+# File di acquisizione che leggono ancora modsec_audit.log
+audit_acquis() {
+    grep -l 'modsec_audit' "$CS/acquis.yaml" "$CS"/acquis.d/*.yaml 2>/dev/null || true
+}
+
+explain_ok() {
+    local line=$1 out
+    out=$(cscli explain --log "$line" --type "$LABEL" 2>&1) || { echo "$out" >&2; return 1; }
+    if ! grep -q "🟢 $PARSER_NAME" <<<"$out"; then
+        echo "$out" >&2
+        return 1
+    fi
+    if ! grep -q "$SCEN_NAME" <<<"$out"; then
+        echo "$out" >&2
+        warn "il parser riconosce la riga ma l'evento non arriva allo scenario $SCEN_NAME"
+        return 1
+    fi
+    grep -E "^\s+\S+ (source_ip|target_fqdn|rule_id) " <<<"$out" || true
+    return 0
+}
+
+cmd_check() {
+    local f rc=0
+    echo "plesk-modsec-crowdsec v$VERSION — $(hostname -f 2>/dev/null || hostname)"
+    cscli version 2>&1 | grep -m1 -i version || true
+    for f in "$PARSER" "$SCEN"; do
+        if [ ! -f "$f" ]; then
+            warn "manca $f"; rc=1
+        elif ! cmp -s "$f" "$SRC/$(basename "$f")"; then
+            warn "$f diverso da quello del pacchetto (install lo aggiorna)"; rc=1
+        else
+            info "ok $f"
+        fi
+    done
+    if [ ! -f "$ACQ" ]; then
+        warn "manca $ACQ"; rc=1
+    elif ! diff -q <(acq_content) "$ACQ" >/dev/null; then
+        warn "$ACQ diverso da quello atteso (install lo rigenera)"; rc=1
+    else
+        info "ok $ACQ"
+    fi
+    for f in $(audit_acquis); do
+        warn "acquisizione modsec_audit.log ancora attiva in $f (0 righe riconosciute: rumore)"
+    done
+    local n
+    n=$( (ls -1 $VHOST_GLOB 2>/dev/null || true) | wc -l)
+    info "error_log vhost presenti: $n"
+    local s
+    s=$(real_sample)
+    if [ -n "$s" ]; then
+        info "ultima riga «Access denied»: ${s:0:110}…"
+    else
+        warn "nessuna riga «Access denied» negli error_log: ModSecurity è attivo?"
+    fi
+    echo "--- metriche CrowdSec (righe lette/riconosciute)"
+    cscli metrics show acquisition 2>/dev/null | grep -E 'error_log|Source' | head -8 || true
+    cscli metrics show parsers 2>/dev/null | grep -E "$PARSER_NAME|Parsers" || warn "parser $PARSER_NAME senza metriche (non ancora caricato o nessuna riga)"
+    cscli metrics show scenarios 2>/dev/null | grep -E "$SCEN_NAME" || info "scenario $SCEN_NAME: nessun secchio ancora"
+    return $rc
+}
+
+cmd_install() {
+    local ts bak f
+    for f in "$SRC/dueclic-plesk-modsecurity.yaml" "$SRC/dueclic-plesk-modsecurity-deny.yaml" "$SRC/esempio.log"; do
+        [ -f "$f" ] || die "manca $f nel pacchetto"
+    done
+    ts=$(date +%Y%m%d-%H%M%S)
+    bak=$BACKUP_ROOT/$ts-plesk-modsec-crowdsec
+    install -d -m 0700 "$bak"
+    cp -a "$CS/acquis.yaml" "$bak/" 2>/dev/null || true
+    [ -d "$CS/acquis.d" ] && cp -a "$CS/acquis.d" "$bak/"
+    for f in "$PARSER" "$SCEN"; do
+        [ -f "$f" ] && cp -a "$f" "$bak/"
+    done
+    info "backup in $bak"
+
+    restore() {
+        warn "ripristino dei file di prima"
+        for f in "$PARSER" "$SCEN"; do
+            if [ -f "$bak/$(basename "$f")" ]; then cp -a "$bak/$(basename "$f")" "$f"; else rm -f "$f"; fi
+        done
+        if [ -f "$bak/acquis.d/$(basename "$ACQ")" ]; then cp -a "$bak/acquis.d/$(basename "$ACQ")" "$ACQ"; else rm -f "$ACQ"; fi
+    }
+
+    mkdir -p "$(dirname "$PARSER")" "$(dirname "$SCEN")" "$CS/acquis.d"
+    install -m 0644 "$SRC/dueclic-plesk-modsecurity.yaml" "$PARSER"
+    install -m 0644 "$SRC/dueclic-plesk-modsecurity-deny.yaml" "$SCEN"
+    acq_content > "$ACQ.tmp" && chmod 0644 "$ACQ.tmp" && mv "$ACQ.tmp" "$ACQ"
+    info "file installati"
+
+    local line
+    line=$(real_sample)
+    if [ -n "$line" ]; then
+        info "prova con l'ultima riga vera del server"
+    else
+        line=$(grep -v '^#' "$SRC/esempio.log" | head -1)
+        warn "nessuna riga vera: prova con l'esempio del pacchetto"
+    fi
+    if ! explain_ok "$line"; then
+        restore
+        die "il parser non riconosce la riga (sopra l'output di cscli explain). CrowdSec non ricaricato."
+    fi
+    info "cscli explain: riga riconosciuta e passata allo scenario"
+
+    if command -v crowdsec >/dev/null && ! crowdsec -t >/dev/null 2>&1; then
+        crowdsec -t 2>&1 | tail -5 >&2
+        restore
+        die "crowdsec -t: configurazione non valida. CrowdSec non ricaricato."
+    fi
+
+    for f in $(audit_acquis); do
+        if [ "$f" != "$CS/acquis.yaml" ] && only_audit "$f"; then
+            mkdir -p "$bak/disattivati"
+            mv "$f" "$bak/disattivati/"
+            info "disattivata l'acquisizione rotta $f (copia in $bak/disattivati/)"
+        else
+            warn "modsec_audit.log è letto da $f insieme ad altro: da togliere a mano"
+        fi
+    done
+
+    systemctl reload crowdsec 2>/dev/null || systemctl restart crowdsec
+    sleep 3
+    systemctl is-active --quiet crowdsec || { restore; systemctl restart crowdsec || true; die "CrowdSec non è ripartito: file ripristinati"; }
+    info "CrowdSec ricaricato"
+    echo
+    cmd_check || true
+}
+
+cmd_uninstall() {
+    local ts bak f
+    ts=$(date +%Y%m%d-%H%M%S)
+    bak=$BACKUP_ROOT/$ts-plesk-modsec-crowdsec-uninstall
+    install -d -m 0700 "$bak"
+    for f in "$PARSER" "$SCEN" "$ACQ"; do
+        [ -f "$f" ] && mv "$f" "$bak/" && info "tolto $f"
+    done
+    info "copie in $bak"
+    systemctl reload crowdsec 2>/dev/null || systemctl restart crowdsec
+    info "CrowdSec ricaricato"
+}
+
+case "${1:-}" in
+    check)     cmd_check ;;
+    install)   cmd_install ;;
+    uninstall) cmd_uninstall ;;
+    *) echo "uso: $0 check|install|uninstall" >&2; exit 2 ;;
+esac

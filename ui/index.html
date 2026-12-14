@@ -33,6 +33,13 @@
   .panel-header { padding: 16px 20px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; }
   .panel-header h2 { font-size: 15px; font-weight: 600; }
   .panel-body { padding: 20px; }
+  .panel.collapsed > .panel-header { border-bottom: none; }
+  .panel.collapsed > .panel-body { display: none; }
+  .panel-fold { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; margin-right: 8px;
+    border: 1px solid var(--border); border-radius: 4px; background: var(--bg3); color: var(--text); font-size: 15px; line-height: 1;
+    cursor: pointer; vertical-align: middle; padding: 0; }
+  .panel-fold:hover { border-color: var(--text2); }
+  .panel-header h2.foldable { cursor: pointer; user-select: none; }
   .form-row { display: flex; gap: 12px; margin-bottom: 16px; flex-wrap: wrap; }
   input, select { background: var(--bg3); border: 1px solid var(--border); color: var(--text); border-radius: 6px; padding: 9px 14px; font-size: 14px; outline: none; transition: border-color 0.2s; }
   input:focus, select:focus { border-color: var(--accent); }
@@ -282,6 +289,11 @@
         <h3 class="cs-title">Avvisi <span id="cs-alert-period" class="cs-muted"></span></h3>
         <div id="cs-alerts"><button class="btn btn-ghost btn-sm" onclick="csLoadAlerts()">Carica avvisi</button>
           <span class="cs-muted" style="font-size:12px;margin-left:8px">CrowdSec ne conserva al massimo 5000 (poche ore)</span></div>
+
+        <h3 class="cs-title">ModSecurity dei Plesk <span id="cs-ms-period" class="cs-muted"></span></h3>
+        <div class="cs-note">Richieste bloccate da ModSecurity sui Plesk: 5 blocchi dallo stesso IP in ~10 minuti → ban su HAProxy
+          (scenario <code>dueclic/plesk-modsecurity-deny</code>, pacchetto <code>deploy/plesk-modsec</code>). Storico di 30 giorni su server1.</div>
+        <div id="cs-modsec"><button class="btn btn-ghost btn-sm" onclick="csLoadModsec()">Carica ModSecurity</button></div>
       </div>
     </div>
 
@@ -365,6 +377,28 @@ function showApp() {
   document.getElementById('app').style.display = 'block';
   init();
 }
+
+// Schede apribili con +/−: all'apertura della pagina solo «Domini» è aperta
+// («Aggiungi Dominio» resta sempre visibile)
+function initPanelFolds() {
+  document.querySelectorAll('#app .panel').forEach(panel => {
+    const h2 = panel.querySelector(':scope > .panel-header h2');
+    if (!h2 || h2.textContent.includes('Aggiungi Dominio') || h2.querySelector('.panel-fold')) return;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'panel-fold';
+    h2.classList.add('foldable');
+    h2.prepend(btn);
+    const set = open => {
+      panel.classList.toggle('collapsed', !open);
+      btn.textContent = open ? '−' : '+';
+      btn.title = open ? 'Chiudi' : 'Apri';
+    };
+    set(h2.textContent.includes('Domini'));
+    h2.addEventListener('click', () => set(panel.classList.contains('collapsed')));
+  });
+}
+initPanelFolds();
 
 let timersStarted = false;
 async function init() {
@@ -926,6 +960,70 @@ async function csLoadAlerts() {
           <td style="font-size:12px">${esc(r.as || '')}</td><td>${esc(r.decisions || '')}</td></tr>`).join('')}</tbody>
       </table></div></details>
     <div style="margin-top:8px"><button class="btn btn-ghost btn-sm" onclick="csLoadAlerts()">↻ Ricarica avvisi</button></div>`;
+}
+
+// ── ModSecurity dei Plesk ───────────────────────────────────────
+function csAgo(iso) {
+  const t = Date.parse(iso || '');
+  if (!t) return '-';
+  const m = Math.round((Date.now() - t) / 60000);
+  return m < 60 ? `${m} min fa` : m < 2880 ? `${Math.round(m / 60)} h fa` : `${Math.round(m / 1440)} giorni fa`;
+}
+
+function csGoCheck(ip) {
+  document.getElementById('cs-ip').value = ip;
+  csCheck();
+  document.getElementById('cs-ip').scrollIntoView({behavior: 'smooth', block: 'center'});
+}
+
+async function csLoadModsec() {
+  const el = document.getElementById('cs-modsec');
+  el.innerHTML = '<span class="cs-muted">Caricamento… (qualche secondo)</span>';
+  const res = await api('/api/crowdsec/modsec');
+  if (!res.success) { el.innerHTML = `<span style="color:var(--red)">${esc(res.message || 'Errore')}</span>`; return; }
+  const d = res.data;
+  document.getElementById('cs-ms-period').textContent = d.count
+    ? `— ${d.count} avvisi dal ${csDate(d.from)} al ${csDate(d.to)} (UTC)` : '— nessun avviso ancora';
+  const pkg = s => s.parser && s.scenario ? '<span class="cs-no">installato</span>'
+    : (s.parser === null && s.scenario === null) ? '<span class="cs-muted">sconosciuto</span>'
+    : `<span class="cs-yes">${s.parser ? '' : 'manca il parser'}${!s.parser && !s.scenario ? ', ' : ''}${s.scenario ? '' : 'manca lo scenario'}</span>`;
+  const hb = s => {
+    const old = (Date.now() - Date.parse(s.heartbeat || '')) > 10 * 60000;
+    return `<span class="${old ? 'cs-yes' : ''}" title="${esc(csDate(s.heartbeat))} UTC">${esc(s.version || '')} · ${esc(csAgo(s.heartbeat))}</span>`;
+  };
+  const quiet = s => s.parser && s.scenario && !s.alerts_7d ? ' <span class="cs-muted" title="Nessun avviso in 7 giorni: ModSecurity attivo? Controllare con plesk-modsec-crowdsec check">(nessun avviso in 7 giorni)</span>' : '';
+  el.innerHTML = `
+    <div class="table-wrap"><table>
+      <thead><tr><th>Server</th><th>Pacchetto</th><th>Agent CrowdSec</th><th>24 h</th><th>7 giorni</th><th>30 giorni</th><th>IP distinti</th><th>Ultimo avviso</th></tr></thead>
+      <tbody>${d.servers.map(s => `<tr>
+        <td>${esc(s.name)} <span class="cs-muted" style="font-size:12px">${esc(s.ip || '')}</span></td>
+        <td>${pkg(s)}${quiet(s)}</td><td>${hb(s)}</td>
+        <td>${s.alerts_24h}</td><td>${s.alerts_7d}</td><td>${s.alerts_30d}</td><td>${s.ips_30d}</td>
+        <td style="white-space:nowrap">${s.last ? esc(csDate(s.last)) : '-'}</td></tr>`).join('')}</tbody>
+    </table></div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(380px,1fr));gap:14px;margin-top:12px">
+      <div><div class="cs-muted" style="margin-bottom:4px">Regole più frequenti</div>
+        <div class="table-wrap" style="max-height:300px;overflow-y:auto"><table>
+          <thead><tr><th>ID</th><th>Regola</th><th>Avvisi</th><th>IP</th></tr></thead>
+          <tbody>${d.rules.length ? d.rules.map(r => `<tr><td class="cs-ip">${esc(r.id)}</td><td style="font-size:12px">${esc(r.msg || '')}</td><td>${r.alerts}</td><td>${r.ips}</td></tr>`).join('')
+            : '<tr><td colspan="4" class="cs-muted">Nessuna</td></tr>'}</tbody></table></div></div>
+      <div><div class="cs-muted" style="margin-bottom:4px">Siti più colpiti</div>
+        <div class="table-wrap" style="max-height:300px;overflow-y:auto"><table>
+          <thead><tr><th>Sito</th><th>Server</th><th>Avvisi</th><th>IP</th></tr></thead>
+          <tbody>${d.sites.length ? d.sites.map(r => `<tr><td>${esc(r.host)}</td><td>${esc(r.machine)}</td><td>${r.alerts}</td><td>${r.ips}</td></tr>`).join('')
+            : '<tr><td colspan="4" class="cs-muted">Nessuno</td></tr>'}</tbody></table></div></div>
+    </div>
+    <details style="margin-top:10px"><summary class="cs-muted" style="cursor:pointer">Ultimi ${d.recent.length} avvisi</summary>
+      <div class="table-wrap" style="max-height:360px;overflow-y:auto"><table>
+        <thead><tr><th>Ora (UTC)</th><th>Server</th><th>IP</th><th>Sito</th><th>Percorso</th><th>Regola</th><th>Decisione</th></tr></thead>
+        <tbody>${d.recent.map(r => `<tr>
+          <td style="white-space:nowrap">${esc(csDate(r.time))}</td><td>${esc(r.machine)}</td>
+          <td class="cs-ip"><a href="#" onclick="csGoCheck('${esc(r.ip)}');return false" title="${esc((r.country || '') + ' ' + (r.as || ''))}">${esc(r.ip)}</a></td>
+          <td>${esc(r.host || '')}</td><td style="font-size:12px;word-break:break-all">${esc(r.uri || '')}</td>
+          <td style="font-size:12px" title="${esc((r.rules || []).join(', '))}">${esc(r.rule_id || '')} ${esc(r.rule_msg || '')}</td>
+          <td>${esc(r.decision || '')}</td></tr>`).join('')}</tbody>
+      </table></div></details>
+    <div style="margin-top:8px"><button class="btn btn-ghost btn-sm" onclick="csLoadModsec()">↻ Ricarica ModSecurity</button></div>`;
 }
 
 function esc(s) {

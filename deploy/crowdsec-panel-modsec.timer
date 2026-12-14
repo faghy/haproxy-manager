@@ -1,0 +1,11 @@
+# /etc/systemd/system/crowdsec-panel-modsec.timer — sul server della LAPI (server1)
+[Unit]
+Description=Storico avvisi ModSecurity dei Plesk ogni 30 minuti
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

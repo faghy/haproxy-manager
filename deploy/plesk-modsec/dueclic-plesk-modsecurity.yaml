@@ -1,0 +1,47 @@
+# =============================================
+# /etc/crowdsec/parsers/s01-parse/dueclic-plesk-modsecurity.yaml
+# Parser locale (non dell'hub): installato e aggiornato da plesk-modsec-crowdsec.
+#
+# Righe «ModSecurity: Access denied» dell'error_log di Apache su Plesk
+# (ModSecurity 2.x, regole Comodo CWAF o OWASP CRS), lette dall'acquisizione
+# acquis.d/plesk-modsecurity.yaml con label type "plesk-modsecurity".
+# Il parser dell'hub crowdsecurity/modsecurity non riconosce questo formato.
+#
+# Esempio:
+# [Sun Nov 15 08:04:07.329756 2026] [security2:error] [pid 3265378:tid 3265415] [client 203.0.113.1:0] ModSecurity: Access denied with code 403 (phase 1). Matched phrase "/.env" at REQUEST_URI. [file "/etc/apache2/modsecurity.d/rules/comodo_free/02_Global_Generic.conf"] [line "120"] [id "210492"] [rev "3"] [severity "CRITICAL"] [tag "CWAF"] [tag "Generic"] [hostname "example.it"] [uri "/.env"] [unique_id "avlZZ29oXg5tXkMOBqw9xQAAAQw"]
+#
+# Si prende l'ultimo [client …]: è quello scritto da ModSecurity, senza porta
+# (con IPv6 la porta del primo sarebbe ambigua). L'IP è quello reale del
+# visitatore perché i Plesk dietro HAProxy hanno mod_remoteip / real_ip.
+# =============================================
+onsuccess: next_stage
+filter: "evt.Parsed.program == 'plesk-modsecurity'"
+name: dueclic/plesk-modsecurity
+description: "Plesk: richieste bloccate da ModSecurity (error_log di Apache)"
+pattern_syntax:
+  PLESK_MODSEC_TS: '%{DAY} %{MONTH} %{MONTHDAY} %{TIME} %{YEAR}'
+  PLESK_MODSEC_VAL: '[^"]*'
+grok:
+  pattern: '^\[%{PLESK_MODSEC_TS:timestamp}\] \[[^\]]*\] \[pid [^\]]*\](?: \[client %{IP:source_ip}(?::%{INT})?\])+ ModSecurity: Access denied with code %{INT:http_status}(?: \(phase %{INT:modsec_phase}\))?\..*? \[id "%{INT:rule_id}"\](?:.*? \[msg "%{PLESK_MODSEC_VAL:rule_msg}"\])?(?:.*? \[severity "%{PLESK_MODSEC_VAL:rule_severity}"\])?.*? \[hostname "%{PLESK_MODSEC_VAL:target_fqdn}"\] \[uri "%{PLESK_MODSEC_VAL:http_path}"\]'
+  apply_on: message
+statics:
+  - meta: log_type
+    value: modsecurity_deny
+  - meta: service
+    value: http
+  - meta: source_ip
+    expression: evt.Parsed.source_ip
+  - meta: target_fqdn
+    expression: evt.Parsed.target_fqdn
+  - meta: http_path
+    expression: evt.Parsed.http_path
+  - meta: http_status
+    expression: evt.Parsed.http_status
+  - meta: rule_id
+    expression: evt.Parsed.rule_id
+  - meta: rule_msg
+    expression: evt.Parsed.rule_msg
+  - meta: rule_severity
+    expression: evt.Parsed.rule_severity
+  - target: evt.StrTime
+    expression: evt.Parsed.timestamp

@@ -1,0 +1,10 @@
+# /etc/systemd/system/crowdsec-panel-modsec.service — sul server della LAPI (server1)
+# Copia gli avvisi ModSecurity dei Plesk dalla LAPI (che ne tiene al massimo
+# 5000, poche ore) nello storico di 30 giorni letto da haproxy-manager.
+[Unit]
+Description=Storico avvisi ModSecurity dei Plesk per haproxy-manager
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/crowdsec-panel modsec-collect
