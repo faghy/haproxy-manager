@@ -1,6 +1,9 @@
 name: dueclic/cleitext-preview-whitelist
-description: "Ignora le richieste ai segnaposto non compilati di Cleitext (INSERISCI_URL_…)"
+description: "Ignora i 404 dei segnaposto non compilati di Cleitext (…/INSERISCI_URL_FOTO_1)"
 whitelist:
   reason: "segnaposto Cleitext non compilato: 404 del browser del redattore o del visitatore, non probing"
   expression:
-    - evt.Parsed.request contains 'INSERISCI_URL'
+    # Solo il segnaposto come ultimo segmento del percorso, senza query né
+    # frammento, solo GET e solo con risposta 404: aggiungere la parola a un probe
+    # (/.env?INSERISCI_URL, /wp-login.php?x=INSERISCI_URL…) non basta
+    - evt.Parsed.request matches '^/([^?#]*/)?INSERISCI_URL_[A-Z0-9_]+/?$' && evt.Parsed.status == '404' && evt.Parsed.verb == 'GET'

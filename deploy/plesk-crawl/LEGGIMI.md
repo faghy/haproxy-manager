@@ -49,7 +49,9 @@ Licenza: GPL-3.0-or-later
 
 `dueclic-cleitext-preview-whitelist.yaml` va in
 `/etc/crowdsec/parsers/s02-enrich/` (nome `dueclic/cleitext-preview-whitelist`)
-e fa ignorare a CrowdSec le richieste che contengono `INSERISCI_URL`: sono le
+e fa ignorare a CrowdSec i 404 il cui percorso finisce con un segnaposto
+`INSERISCI_URL_…` (solo GET, senza query né frammento: aggiungere la parola a un probe
+come `/.env?INSERISCI_URL` non basta per sfuggire al ban): sono le
 immagini segnaposto non compilate di un blocco Cleitext, che producevano una
 raffica di 404 e facevano bannare redattori e visitatori da
 `crowdsecurity/http-probing` e dagli scenari di crawl. La causa è corretta in
@@ -57,6 +59,7 @@ Cleitext 0.138.2 / Fresco 2.16.1; la whitelist resta come protezione per i
 siti non aggiornati. Stesso percorso del file messo a mano su server8: il
 pacchetto lo sostituisce (copia nel backup), senza doppioni.
 
-Prova dopo l'installazione:
+Prova dopo l'installazione (il primo deve risultare whitelisted, il secondo no):
 
     cscli explain --type nginx --log '1.2.3.4 - - [18/Dec/2026:10:00:00 +0100] "GET /pagina/INSERISCI_URL_FOTO_1 HTTP/2.0" 404 0 "-" "Mozilla/5.0"' | grep -i whitelist
+    cscli explain --type nginx --log '1.2.3.4 - - [18/Dec/2026:10:00:00 +0100] "GET /.env?INSERISCI_URL HTTP/2.0" 404 0 "-" "Mozilla/5.0"' | grep -i whitelist
