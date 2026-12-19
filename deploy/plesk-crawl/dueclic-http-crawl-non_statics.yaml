@@ -1,0 +1,26 @@
+# Copia di crowdsecurity/http-crawl-non_statics (hub v0.8) con capacità 80
+# invece di 40: il pannello di Cleitext, aprendo l'editor, fa una ventina di
+# chiamate all'API e poi una per ogni template (40 il 16/12 su
+# nuovo.ultraflex.it) e un amministratore veniva bannato come crawler.
+# Lo scenario dell'hub resta installato (gli aggiornamenti non vedono
+# modifiche); i suoi ban li scarta il postoverflow dueclic/crawl-hub-off.
+# Licenza: GPL-3.0-or-later
+type: leaky
+name: dueclic/http-crawl-non_statics
+description: "Aggressive crawl on non static resources (capacità 80, dueclic)"
+filter: "evt.Meta.log_type in ['http_access-log', 'http_error-log'] && evt.Parsed.static_ressource == 'false' && evt.Parsed.verb in ['GET', 'HEAD']"
+distinct: "evt.Parsed.file_name"
+leakspeed: 0.5s
+capacity: 80
+cache_size: 5
+groupby: "evt.Meta.source_ip + '/' + evt.Meta.target_fqdn"
+blackhole: 1m
+labels:
+  confidence: 1
+  spoofable: 0
+  classification:
+    - attack.T1595
+  behavior: "http:crawl"
+  service: http
+  label: "Aggressive Crawl"
+  remediation: true

@@ -1,0 +1,9 @@
+# Scarta i ban di crowdsecurity/http-crawl-non_statics (capacità 40):
+# al suo posto decide dueclic/http-crawl-non_statics (capacità 80).
+# Licenza: GPL-3.0-or-later
+name: dueclic/crawl-hub-off
+description: "Ban di crowdsecurity/http-crawl-non_statics sostituiti da dueclic/http-crawl-non_statics"
+whitelist:
+  reason: "sostituito da dueclic/http-crawl-non_statics (capacità 80)"
+  expression:
+    - evt.Overflow.Alert.GetScenario() == 'crowdsecurity/http-crawl-non_statics'

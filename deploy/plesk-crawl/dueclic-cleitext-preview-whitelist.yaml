@@ -1,0 +1,6 @@
+name: dueclic/cleitext-preview-whitelist
+description: "Ignora le richieste ai segnaposto non compilati di Cleitext (INSERISCI_URL_…)"
+whitelist:
+  reason: "segnaposto Cleitext non compilato: 404 del browser del redattore o del visitatore, non probing"
+  expression:
+    - evt.Parsed.request contains 'INSERISCI_URL'

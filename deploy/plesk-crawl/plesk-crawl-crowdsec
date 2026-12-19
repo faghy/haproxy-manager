@@ -1,0 +1,130 @@
+#!/bin/bash
+# =============================================
+# plesk-crawl-crowdsec — soglia più alta per i ban «Aggressive Crawl»
+#
+# Uso (da root, sul server Plesk, dalla cartella del pacchetto):
+#   ./plesk-crawl-crowdsec check       stato, senza modificare niente
+#   ./plesk-crawl-crowdsec install     installa o aggiorna (idempotente)
+#   ./plesk-crawl-crowdsec uninstall   toglie i file del pacchetto
+#
+# Installa solo file propri sotto /etc/crowdsec (locali, ignorati da
+# `cscli hub upgrade`); non tocca lo scenario dell'hub né la collezione:
+#
+#   scenarios/dueclic-http-crawl-non_statics.yaml        capacità 80
+#   postoverflows/s01-whitelist/dueclic-crawl-hub-off.yaml
+#        scarta i ban di crowdsecurity/http-crawl-non_statics (capacità 40)
+#   parsers/s02-enrich/dueclic-cleitext-preview-whitelist.yaml
+#        ignora le richieste con INSERISCI_URL (segnaposto Cleitext non
+#        compilati: 404 che facevano scattare http-probing e i crawl)
+#
+# install: copia in $BACKUP_ROOT/<data>-plesk-crawl-crowdsec/ (predefinito
+# /var/backups/plesk-crawl-crowdsec, si cambia con BACKUP_ROOT=…), controlla
+# la configurazione (crowdsec -t) e solo allora ricarica CrowdSec. Se il
+# controllo fallisce rimette i file di prima e non ricarica.
+# Licenza: GPL-3.0-or-later
+# =============================================
+set -euo pipefail
+
+SRC=$(dirname "$(readlink -f "$0")")
+CS=/etc/crowdsec
+HUB_SCEN=crowdsecurity/http-crawl-non_statics
+SCEN_NAME=dueclic/http-crawl-non_statics
+PO_NAME=dueclic/crawl-hub-off
+WL_NAME=dueclic/cleitext-preview-whitelist
+SCEN=$CS/scenarios/dueclic-http-crawl-non_statics.yaml
+PO=$CS/postoverflows/s01-whitelist/dueclic-crawl-hub-off.yaml
+WL=$CS/parsers/s02-enrich/dueclic-cleitext-preview-whitelist.yaml
+BACKUP_ROOT=${BACKUP_ROOT:-/var/backups/plesk-crawl-crowdsec}
+
+die()  { echo "ERRORE: $*" >&2; exit 1; }
+info() { echo "• $*"; }
+warn() { echo "! $*"; }
+
+[ "$(id -u)" -eq 0 ] || die "serve root"
+command -v cscli >/dev/null || die "cscli non trovato: CrowdSec non è installato"
+
+hub_enabled() { cscli scenarios list -o raw 2>/dev/null | grep -q "^$HUB_SCEN,"; }
+same() { [ -f "$2" ] && cmp -s "$1" "$2"; }
+
+reload_crowdsec() {
+    if systemctl is-active --quiet crowdsec; then
+        systemctl reload crowdsec 2>/dev/null || systemctl restart crowdsec
+        sleep 3
+        systemctl is-active --quiet crowdsec || die "CrowdSec non è ripartito: controllare journalctl -u crowdsec"
+    else
+        warn "CrowdSec non è attivo: file installati, nessun reload"
+    fi
+}
+
+do_check() {
+    hub_enabled && info "scenario dell'hub $HUB_SCEN attivo" \
+                || warn "scenario dell'hub $HUB_SCEN non attivo (il pacchetto non serve)"
+    if same "$SRC/dueclic-http-crawl-non_statics.yaml" "$SCEN"; then info "$SCEN_NAME installato (capacità 80)"
+    elif [ -f "$SCEN" ]; then warn "$SCEN diverso dal pacchetto"
+    else info "$SCEN_NAME non installato"; fi
+    if same "$SRC/dueclic-crawl-hub-off.yaml" "$PO"; then info "$PO_NAME installato"
+    elif [ -f "$PO" ]; then warn "$PO diverso dal pacchetto"
+    else info "$PO_NAME non installato"; fi
+    if same "$SRC/dueclic-cleitext-preview-whitelist.yaml" "$WL"; then info "$WL_NAME installato"
+    elif [ -f "$WL" ]; then warn "$WL diverso dal pacchetto"
+    else info "$WL_NAME non installato"; fi
+    cscli scenarios list 2>/dev/null | grep -i "crawl-non_statics" || true
+    cscli postoverflows list 2>/dev/null | grep -i "crawl-hub-off" || true
+    cscli parsers list 2>/dev/null | grep -i "cleitext-preview" || true
+}
+
+do_install() {
+    hub_enabled || warn "scenario dell'hub $HUB_SCEN non attivo: installo comunque"
+    local b f
+    b="$BACKUP_ROOT/$(date +%Y%m%d-%H%M%S)-plesk-crawl-crowdsec"
+    mkdir -p "$b"
+    for f in "$SCEN" "$PO" "$WL"; do [ -f "$f" ] && cp -a "$f" "$b/"; done
+    info "backup in $b"
+
+    restore() {
+        warn "ripristino dei file di prima"
+        rm -f "$SCEN" "$PO" "$WL"
+        [ -f "$b/$(basename "$SCEN")" ] && cp -a "$b/$(basename "$SCEN")" "$SCEN"
+        [ -f "$b/$(basename "$PO")" ] && cp -a "$b/$(basename "$PO")" "$PO"
+        [ -f "$b/$(basename "$WL")" ] && cp -a "$b/$(basename "$WL")" "$WL"
+        return 0
+    }
+
+    mkdir -p "$(dirname "$PO")"
+    install -m 0644 "$SRC/dueclic-http-crawl-non_statics.yaml" "$SCEN"
+    install -m 0644 "$SRC/dueclic-crawl-hub-off.yaml" "$PO"
+    mkdir -p "$(dirname "$WL")"
+    install -m 0644 "$SRC/dueclic-cleitext-preview-whitelist.yaml" "$WL"
+
+    if ! crowdsec -c "$CS/config.yaml" -t >"$b/crowdsec-t.log" 2>&1; then
+        tail -5 "$b/crowdsec-t.log" >&2
+        restore
+        die "crowdsec -t fallito: niente reload (log in $b/crowdsec-t.log)"
+    fi
+    cscli scenarios list -o raw 2>/dev/null | grep -q "^$SCEN_NAME," \
+        || { restore; die "$SCEN_NAME non risulta caricato"; }
+    cscli postoverflows list -o raw 2>/dev/null | grep -q "^$PO_NAME," \
+        || { restore; die "$PO_NAME non risulta caricato"; }
+    cscli parsers list -o raw 2>/dev/null | grep -q "^$WL_NAME," \
+        || { restore; die "$WL_NAME non risulta caricato"; }
+    reload_crowdsec
+    info "installato: ban per crawl da 80 richieste (prima 40), segnaposto Cleitext ignorati"
+}
+
+do_uninstall() {
+    local b f
+    b="$BACKUP_ROOT/$(date +%Y%m%d-%H%M%S)-plesk-crawl-crowdsec-uninstall"
+    mkdir -p "$b"
+    for f in "$SCEN" "$PO" "$WL"; do [ -f "$f" ] && cp -a "$f" "$b/"; done
+    rm -f "$SCEN" "$PO" "$WL"
+    crowdsec -c "$CS/config.yaml" -t >/dev/null 2>&1 || warn "crowdsec -t fallito dopo la rimozione: controllare"
+    reload_crowdsec
+    info "rimosso (copia in $b): torna la soglia dell'hub (40)"
+}
+
+case "${1:-}" in
+    check)     do_check ;;
+    install)   do_install ;;
+    uninstall) do_uninstall ;;
+    *) echo "uso: $0 check|install|uninstall" >&2; exit 2 ;;
+esac
