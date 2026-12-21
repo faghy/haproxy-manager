@@ -62,7 +62,9 @@ Il resto dei file non viene toccato:
     Ci vuole `<If>`: un `<Files xmlrpc.php>` perde contro quello del WP Toolkit.
 - **PHP-FPM servito da nginx:** `conf/vhost_nginx.conf` contiene
   `location = /xmlrpc.php` con l'elenco e `fastcgi_pass` al socket del sito,
-  preso da `conf/nginx.conf`.
+  preso da `conf/nginx.conf`. Questo caso ha la precedenza: con «PHP servito
+  da nginx» Plesk mette anche un `location /` verso Apache (:7081) per il
+  resto, ma i `.php` vanno all'FPM, e così anche `xmlrpc.php` (server4).
 
 Il pacchetto salta, e lo segnala, i siti che hanno già regole su `xmlrpc` fatte
 a mano fuori dal blocco. Le righe `include …jetpack-xmlrpc-apache.inc;` e

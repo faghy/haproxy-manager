@@ -205,17 +205,21 @@ sites_with_block() {
 }
 excluded() { [ -s "$EXCLUDE" ] && grep -v '^#' "$EXCLUDE" | awk '{print $1}' | grep -qx "$1"; }
 
+# PHP servito da nginx con PHP-FPM (fastcgi_pass verso un socket unix) vince
+# su proxy_pass :7081: con «PHP da nginx» Plesk mette anche un location /
+# verso Apache per il resto, ma i .php vanno all'FPM (server4, 21/12).
+FPM_RX='fastcgi_pass +"?unix:[^";]+"?'
 site_mode() {  # apache | fpm | ""
     local c="$VHOSTS/$1/conf/nginx.conf"
-    if grep -qE 'proxy_pass "https://[^"]+:7081"' "$c" 2>/dev/null; then echo apache
-    elif grep -q 'fastcgi_pass "unix:' "$c" 2>/dev/null; then echo fpm
+    if grep -qE "$FPM_RX" "$c" 2>/dev/null; then echo fpm
+    elif grep -qE 'proxy_pass "https://[^"]+:7081"' "$c" 2>/dev/null; then echo apache
     else echo ""; fi
 }
 site_apache() {  # destinazione Apache del «location /» di Plesk
     grep -oE 'proxy_pass "https://[^"]+:7081"' "$VHOSTS/$1/conf/nginx.conf" | head -1 | sed 's/^proxy_pass "\(.*\)"$/\1/'
 }
 site_socket() {
-    grep -o 'fastcgi_pass "unix:[^"]*"' "$VHOSTS/$1/conf/nginx.conf" | head -1 | sed 's/^fastcgi_pass "unix:\(.*\)"$/\1/'
+    grep -oE "$FPM_RX" "$VHOSTS/$1/conf/nginx.conf" | head -1 | sed -E 's/^fastcgi_pass +"?unix:([^";]+)"?$/\1/'
 }
 
 # Toglie il blocco del pacchetto e le righe lasciate da un'installazione a mano
