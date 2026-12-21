@@ -1,0 +1,493 @@
+#!/bin/bash
+# =============================================
+# plesk-jetpack-xmlrpc — eccezione per gli IP di Jetpack (WordPress.com) alla
+# misura «Block access to xmlrpc.php» del WP Toolkit di Plesk
+#
+# Uso (da root, sul server Plesk):
+#   ./plesk-jetpack-xmlrpc check        stato e «serve su questo server?», senza modificare niente
+#   ./plesk-jetpack-xmlrpc install      installa script, elenco IP e timer; applica a tutti i siti
+#   ./plesk-jetpack-xmlrpc sync         allinea i siti: aggiunge l'eccezione dove la misura è
+#                                       attiva, la toglie dove non c'è più (lo usa il timer)
+#   ./plesk-jetpack-xmlrpc update-ips   aggiorna l'elenco da jetpack.com/ips-v4.txt (lo usa il timer)
+#   ./plesk-jetpack-xmlrpc uninstall    toglie l'eccezione da tutti i siti, timer e file
+#
+# Su ogni sito con la misura attiva (WP Toolkit scrive «Block access to
+# xmlrpc.php» in conf/nginx.conf) aggiunge un blocco delimitato da
+# «# BEGIN/END dueclic plesk-jetpack-xmlrpc»:
+#   - PHP via Apache: conf/vhost_nginx.conf include jetpack-xmlrpc-apache.inc
+#     (location = /xmlrpc.php → Apache solo per gli IP dell'elenco) e
+#     conf/vhost.conf, conf/vhost_ssl.conf includono jetpack-xmlrpc.conf
+#     (<If> con Require ip: un <Files> perde contro quello del WP Toolkit);
+#   - PHP-FPM servito da nginx: location = /xmlrpc.php con l'elenco e
+#     fastcgi_pass al socket del sito.
+# Il resto dei file del sito non viene toccato. Siti da escludere: un dominio
+# per riga in /etc/dueclic/jetpack-xmlrpc-esclusi.txt.
+# IP in più (altri servizi con IP pubblicati), un CIDR per riga con commento:
+# /etc/dueclic/jetpack-xmlrpc-extra.txt.
+#
+# Ogni modifica: copia in $BACKUP_ROOT/<data>-…, httpdmng --reconfigure-domain,
+# nginx -t e apachectl -t; se qualcosa fallisce rimette i file di prima.
+# Il filtro è sempre sull'IP (visto da nginx/Apache tramite real_ip/remoteip),
+# mai sull'user agent: «Jetpack by WordPress.com» è falsificato quasi sempre.
+# Licenza: GPL-3.0-or-later
+# =============================================
+set -euo pipefail
+
+SELF=$(readlink -f "$0")
+SRC=$(dirname "$SELF")
+NAME=plesk-jetpack-xmlrpc
+BIN=/usr/local/sbin/$NAME
+SHARE=/usr/local/share/$NAME
+URL=https://jetpack.com/ips-v4.txt
+VHOSTS=/var/www/vhosts/system
+NGX_DIR=/etc/nginx/dueclic
+ALLOW=$NGX_DIR/jetpack-allow.inc
+NGX_APACHE_INC=$NGX_DIR/jetpack-xmlrpc-apache.inc
+if [ -d /etc/apache2 ]; then APACHE_ETC=/etc/apache2; else APACHE_ETC=/etc/httpd; fi
+APACHE_DIR=$APACHE_ETC/dueclic
+APACHE_CONF=$APACHE_DIR/jetpack-xmlrpc.conf
+CONF_DIR=/etc/dueclic
+EXTRA=$CONF_DIR/jetpack-xmlrpc-extra.txt
+EXCLUDE=$CONF_DIR/jetpack-xmlrpc-esclusi.txt
+STATE=/var/lib/$NAME
+IPS=$STATE/ips.txt
+BACKUP_ROOT=${BACKUP_ROOT:-/var/backups/$NAME}
+BEGIN="# BEGIN dueclic $NAME (gestito dal pacchetto: non modificare a mano)"
+END="# END dueclic $NAME"
+MEASURE='Block access to xmlrpc.php'
+UNITS="$NAME.service $NAME.timer"
+
+die()  { echo "ERRORE: $*" >&2; exit 1; }
+info() { echo "• $*"; }
+warn() { echo "! $*"; }
+
+[ "$(id -u)" -eq 0 ] || die "serve root"
+[ -d "$VHOSTS" ] || die "$VHOSTS non trovato: non è un server Plesk"
+command -v python3 >/dev/null || die "serve python3"
+if command -v apache2ctl >/dev/null; then APACHECTL=apache2ctl
+elif command -v apachectl >/dev/null; then APACHECTL=apachectl
+else APACHECTL=""; fi
+
+# --------------------------------------------- elenco IP
+# Legge CIDR IPv4 (uno per riga, # commenti) e li stampa normalizzati.
+# Esce con errore se uno non è valido o è troppo largo (/8 o meno).
+validate_cidrs() {
+    python3 -I -c '
+import sys, ipaddress
+out = []
+for n, raw in enumerate(sys.stdin, 1):
+    line = raw.split("#", 1)[0].strip()
+    if not line:
+        continue
+    try:
+        net = ipaddress.IPv4Network(line, strict=True)
+    except ValueError as e:
+        sys.exit(f"riga {n}: {line!r} non è un CIDR IPv4 valido ({e})")
+    if net.prefixlen <= 8:
+        sys.exit(f"riga {n}: {line} è troppo largo")
+    if str(net) not in out:
+        out.append(str(net))
+print("\n".join(out))
+'
+}
+
+# Elenco ufficiale (con controlli) + extra; se il download fallisce, tiene
+# l'elenco attuale; se manca anche quello, usa la copia del pacchetto.
+build_ip_list() {
+    local tmp official n
+    tmp=$(mktemp)
+    if curl -fsS -m 30 "$URL" -o "$tmp" 2>/dev/null && official=$(validate_cidrs <"$tmp" 2>&1); then
+        n=$(printf '%s\n' "$official" | grep -c . || true)
+        if [ "$n" -lt 3 ] || [ "$n" -gt 64 ]; then
+            warn "elenco di $URL con $n righe: sospetto, non lo uso"; official=""
+        fi
+    else
+        warn "download o controllo di $URL non riuscito: ${official:-niente}"; official=""
+    fi
+    rm -f "$tmp"
+    if [ -z "$official" ]; then
+        if [ -s "$IPS" ]; then official=$(grep -v '^#' "$IPS" | validate_cidrs)
+        else official=$(validate_cidrs <"$SHARE/jetpack-ips-v4.txt" 2>/dev/null || validate_cidrs <"$SRC/jetpack-ips-v4.txt"); fi
+        warn "uso l'elenco già presente ($(printf '%s\n' "$official" | grep -c .) reti)"
+    fi
+    {
+        printf '%s\n' "$official"
+        if [ -s "$EXTRA" ]; then validate_cidrs <"$EXTRA"; fi
+    } | validate_cidrs
+}
+
+render_allow() {  # $1 = file con l'elenco
+    echo "# IP di Jetpack ($URL) più $EXTRA. Generato da $NAME il $(date +%d/%m/%Y): non modificare a mano."
+    sed 's/.*/allow &;/' "$1"
+    echo "deny all;"
+}
+
+render_apache() {  # $1 = file con l'elenco
+    echo "# IP di Jetpack ($URL) più $EXTRA. Generato da $NAME il $(date +%d/%m/%Y): non modificare a mano."
+    echo "# <If>: un <Files xmlrpc.php> qui perderebbe contro quello del WP Toolkit."
+    echo '<If "%{REQUEST_URI} =~ m#^/xmlrpc\.php$#">'
+    echo "	Require ip $(tr '\n' ' ' <"$1" | sed 's/ $//')"
+    echo '</If>'
+}
+
+render_nginx_apache_inc() {
+    cat <<EOF
+# location = /xmlrpc.php per i siti con PHP via Apache: passa ad Apache solo gli
+# IP dell'elenco (l'= vince sul «location ~* xmlrpc.php { deny all; }» del
+# WP Toolkit). Direttive proxy come nel «location /» generato da Plesk.
+location = /xmlrpc.php {
+	include $ALLOW;
+	proxy_read_timeout 90;
+	proxy_pass "https://127.0.0.1:7081";
+	proxy_hide_header upgrade;
+	proxy_ssl_server_name on;
+	proxy_ssl_name \$host;
+	proxy_ssl_session_reuse off;
+	proxy_set_header Host             \$host;
+	proxy_set_header X-Real-IP        \$remote_addr;
+	proxy_set_header X-Forwarded-For  \$proxy_add_x_forwarded_for;
+}
+EOF
+}
+
+configs_ok() {
+    nginx -t >/dev/null 2>&1 || { nginx -t 2>&1 | tail -3 >&2; return 1; }
+    if [ -n "$APACHECTL" ]; then
+        $APACHECTL -t >/dev/null 2>&1 || { $APACHECTL -t 2>&1 | tail -3 >&2; return 1; }
+    fi
+}
+
+reload_web() {
+    systemctl reload nginx
+    if [ -n "$APACHECTL" ]; then
+        systemctl reload apache2 2>/dev/null || systemctl reload httpd 2>/dev/null || $APACHECTL -k graceful
+    fi
+}
+
+do_update_ips() {
+    local list b
+    mkdir -p "$STATE" "$NGX_DIR" "$APACHE_DIR"
+    list=$(mktemp)
+    build_ip_list >"$list" || { rm -f "$list"; die "elenco IP non valido"; }
+    [ -s "$list" ] || { rm -f "$list"; die "elenco IP vuoto"; }
+    if [ -f "$IPS" ] && cmp -s "$list" "$IPS" && [ -f "$ALLOW" ] && [ -f "$APACHE_CONF" ] && [ -f "$NGX_APACHE_INC" ]; then
+        rm -f "$list"; info "elenco IP invariato ($(wc -l <"$IPS") reti)"; return 0
+    fi
+    b="$BACKUP_ROOT/$(date +%Y%m%d-%H%M%S)-update-ips"
+    mkdir -p "$b"
+    for f in "$IPS" "$ALLOW" "$APACHE_CONF" "$NGX_APACHE_INC"; do [ -f "$f" ] && cp -a "$f" "$b/"; done
+    install -m 0644 "$list" "$IPS"
+    render_allow "$list" >"$ALLOW.new" && mv "$ALLOW.new" "$ALLOW"
+    render_apache "$list" >"$APACHE_CONF.new" && mv "$APACHE_CONF.new" "$APACHE_CONF"
+    render_nginx_apache_inc >"$NGX_APACHE_INC.new" && mv "$NGX_APACHE_INC.new" "$NGX_APACHE_INC"
+    chmod 0644 "$ALLOW" "$APACHE_CONF" "$NGX_APACHE_INC"
+    rm -f "$list"
+    if ! configs_ok; then
+        warn "configurazione non valida con il nuovo elenco: rimetto quello di prima"
+        for f in "$IPS" "$ALLOW" "$APACHE_CONF" "$NGX_APACHE_INC"; do
+            if [ -f "$b/$(basename "$f")" ]; then cp -a "$b/$(basename "$f")" "$f"; else rm -f "$f"; fi
+        done
+        die "update-ips fallito (copia in $b)"
+    fi
+    reload_web
+    info "elenco IP aggiornato: $(wc -l <"$IPS") reti (copia del precedente in $b)"
+}
+
+# --------------------------------------------- siti
+sites_with_measure() {
+    { grep -l -F "$MEASURE" "$VHOSTS"/*/conf/nginx.conf 2>/dev/null || true; } | awk -F/ '{print $(NF-2)}' | sort -u
+}
+sites_with_block() {
+    { grep -l -F "$BEGIN" "$VHOSTS"/*/conf/vhost_nginx.conf "$VHOSTS"/*/conf/vhost.conf "$VHOSTS"/*/conf/vhost_ssl.conf 2>/dev/null || true; } \
+        | awk -F/ '{print $(NF-2)}' | sort -u
+}
+excluded() { [ -s "$EXCLUDE" ] && grep -v '^#' "$EXCLUDE" | awk '{print $1}' | grep -qx "$1"; }
+
+site_mode() {  # apache | fpm | ""
+    local c="$VHOSTS/$1/conf/nginx.conf"
+    if grep -q 'proxy_pass "https://127.0.0.1:7081"' "$c" 2>/dev/null; then echo apache
+    elif grep -q 'fastcgi_pass "unix:' "$c" 2>/dev/null; then echo fpm
+    else echo ""; fi
+}
+site_socket() {
+    grep -o 'fastcgi_pass "unix:[^"]*"' "$VHOSTS/$1/conf/nginx.conf" | head -1 | sed 's/^fastcgi_pass "unix:\(.*\)"$/\1/'
+}
+
+# Toglie il blocco del pacchetto e le righe lasciate da un'installazione a mano
+# identica (solo «include …jetpack-xmlrpc-apache.inc;» / «Include …jetpack-xmlrpc.conf»).
+strip_block() {  # $1 file
+    [ -f "$1" ] || return 0
+    python3 -I - "$1" "$BEGIN" "$END" "$NGX_APACHE_INC" "$APACHE_CONF" <<'PY'
+import sys
+path, begin, end, ngx_inc, ap_conf = sys.argv[1:]
+manual = {f"include {ngx_inc};", f"Include {ap_conf}"}
+out, skip = [], False
+for line in open(path, encoding="utf-8", errors="surrogateescape"):
+    s = line.strip()
+    if s == begin: skip = True; continue
+    if skip and s == end: skip = False; continue
+    if skip or s in manual: continue
+    out.append(line)
+while out and not out[-1].strip(): out.pop()
+text = "".join(out)
+if text and not text.endswith("\n"): text += "\n"
+open(path, "w", encoding="utf-8", errors="surrogateescape").write(text)
+PY
+}
+
+# Il file ha già regole su xmlrpc fuori dal blocco del pacchetto? (allora non tocco il sito)
+foreign_xmlrpc() {  # $1 file
+    [ -f "$1" ] || return 1
+    python3 -I - "$1" "$BEGIN" "$END" "$NGX_APACHE_INC" "$APACHE_CONF" <<'PY'
+import sys
+path, begin, end, ngx_inc, ap_conf = sys.argv[1:]
+manual = {f"include {ngx_inc};", f"Include {ap_conf}"}
+skip = False
+for line in open(path, encoding="utf-8", errors="surrogateescape"):
+    s = line.strip()
+    if s == begin: skip = True; continue
+    if skip and s == end: skip = False; continue
+    if skip or s in manual or s.startswith("#"): continue
+    if "xmlrpc" in s.lower(): sys.exit(0)
+sys.exit(1)
+PY
+}
+
+append_block() {  # $1 file, stdin = contenuto
+    local f=$1 body
+    body=$(cat)
+    if [ ! -f "$f" ]; then install -m 0644 /dev/null "$f"; fi
+    { [ -s "$f" ] && echo; echo "$BEGIN"; printf '%s\n' "$body"; echo "$END"; } >>"$f"
+}
+
+reconfigure() { plesk sbin httpdmng --reconfigure-domain "$1" >/dev/null 2>&1; }
+
+# Applica (add) o toglie (del) l'eccezione su un sito, con copia e ripristino.
+# Esce con 0 se fatto, 1 se fallito (file rimessi), 2 se saltato (regole a mano).
+apply_site() {  # $1 dominio, $2 add|del, $3 cartella backup
+    local d=$1 act=$2 b="$3/$1" c="$VHOSTS/$1/conf" mode sock f
+    mode=$(site_mode "$d")
+    if [ "$act" = add ]; then
+        [ -n "$mode" ] || { warn "$d: né proxy verso Apache né fastcgi in nginx.conf, salto"; return 2; }
+        for f in "$c/vhost_nginx.conf" "$c/vhost.conf" "$c/vhost_ssl.conf"; do
+            if foreign_xmlrpc "$f"; then warn "$d: $(basename "$f") ha già regole su xmlrpc fatte a mano, salto il sito"; return 2; fi
+        done
+    fi
+    mkdir -p "$b"
+    for f in vhost_nginx.conf vhost.conf vhost_ssl.conf; do [ -f "$c/$f" ] && cp -a "$c/$f" "$b/"; done
+    for f in vhost_nginx.conf vhost.conf vhost_ssl.conf; do strip_block "$c/$f"; done
+    if [ "$act" = add ]; then
+        if [ "$mode" = apache ]; then
+            echo "include $NGX_APACHE_INC;" | append_block "$c/vhost_nginx.conf"
+            echo "Include $APACHE_CONF" | append_block "$c/vhost.conf"
+            echo "Include $APACHE_CONF" | append_block "$c/vhost_ssl.conf"
+        else
+            sock=$(site_socket "$d")
+            [ -S "$sock" ] || warn "$d: socket $sock non presente adesso (PHP-FPM su richiesta?)"
+            append_block "$c/vhost_nginx.conf" <<EOF
+location = /xmlrpc.php {
+	include $ALLOW;
+	fastcgi_read_timeout 300;
+	try_files \$uri =404;
+	fastcgi_pass "unix:$sock";
+	include /etc/nginx/fastcgi.conf;
+}
+EOF
+        fi
+    fi
+    # file rimasti vuoti: via (in aggiunta solo se prima non c'erano)
+    for f in vhost_nginx.conf vhost.conf vhost_ssl.conf; do
+        if [ -f "$c/$f" ] && [ ! -s "$c/$f" ] && { [ "$act" = del ] || [ ! -f "$b/$f" ]; }; then rm -f "$c/$f"; fi
+    done
+    if reconfigure "$d" && configs_ok \
+       && { [ "$act" = del ] || grep -q "vhost_nginx.conf" "$c/nginx.conf"; }; then
+        info "$d: eccezione $([ "$act" = add ] && echo "applicata ($mode)" || echo tolta)"
+        return 0
+    fi
+    warn "$d: reconfigure o controllo fallito, rimetto i file di prima"
+    for f in vhost_nginx.conf vhost.conf vhost_ssl.conf; do
+        if [ -f "$b/$f" ]; then cp -a "$b/$f" "$c/$f"; else rm -f "$c/$f"; fi
+    done
+    reconfigure "$d" || true
+    configs_ok || warn "ATTENZIONE: nginx/apache non validi anche dopo il ripristino di $d"
+    return 1
+}
+
+# Il blocco presente è quello giusto per la modalità del sito?
+block_current() {  # $1 dominio
+    local c="$VHOSTS/$1/conf" mode
+    mode=$(site_mode "$1")
+    grep -qF "$BEGIN" "$c/vhost_nginx.conf" 2>/dev/null || return 1
+    if [ "$mode" = apache ]; then
+        grep -qF "include $NGX_APACHE_INC;" "$c/vhost_nginx.conf" \
+            && grep -qF "$BEGIN" "$c/vhost_ssl.conf" 2>/dev/null && grep -qF "$BEGIN" "$c/vhost.conf" 2>/dev/null
+    else
+        grep -qF "fastcgi_pass \"unix:$(site_socket "$1")\";" "$c/vhost_nginx.conf"
+    fi
+}
+
+do_sync() {
+    [ -f "$ALLOW" ] && [ -f "$APACHE_CONF" ] && [ -f "$NGX_APACHE_INC" ] || do_update_ips
+    local b d ok=0 ko=0 skip=0 want rc
+    b="$BACKUP_ROOT/$(date +%Y%m%d-%H%M%S)-sync"
+    want=$(sites_with_measure)
+    for d in $want; do
+        excluded "$d" && continue
+        block_current "$d" && continue
+        rc=0; apply_site "$d" add "$b" || rc=$?
+        case $rc in 0) ok=$((ok+1)) ;; 2) skip=$((skip+1)) ;; *) ko=$((ko+1)) ;; esac
+    done
+    for d in $(sites_with_block); do
+        if ! printf '%s\n' "$want" | grep -qx "$d" || excluded "$d"; then
+            if apply_site "$d" del "$b"; then ok=$((ok+1)); else ko=$((ko+1)); fi
+        fi
+    done
+    [ -d "$b" ] && info "copie dei file dei siti modificati in $b"
+    info "sync: $ok siti modificati, $skip saltati, $ko non riusciti, $(printf '%s\n' "$want" | grep -c . || true) con la misura attiva"
+    [ "$ko" -eq 0 ]
+}
+
+# --------------------------------------------- check
+realip_check() {
+    local from hdr
+    from=$(nginx -T 2>/dev/null | grep -E '^\s*set_real_ip_from' | awk '{print $2}' | tr -d ';' | sort -u | tr '\n' ' ')
+    hdr=$(nginx -T 2>/dev/null | grep -E '^\s*real_ip_header' | awk '{print $2}' | tr -d ';' | sort -u | tr '\n' ' ')
+    if [ -z "$from" ]; then
+        warn "nginx: nessun set_real_ip_from: nginx vede l'IP di HAProxy, non quello di Jetpack: l'eccezione non funzionerebbe"
+    elif printf '%s' "$from" | grep -qE '(^| )(0\.0\.0\.0/0|::/0)( |$)'; then
+        warn "nginx: set_real_ip_from accetta chiunque ($from): un X-Forwarded-For falso aprirebbe xmlrpc.php"
+    else
+        info "nginx: IP reale da $hdr, solo da $from"
+    fi
+}
+
+log_report() {  # $1 = siti con la misura (uno per riga)
+    python3 -I - "$VHOSTS" "$IPS" "$SHARE/jetpack-ips-v4.txt" "$SRC/jetpack-ips-v4.txt" "$1" <<'PY'
+import sys, os, re, ipaddress, glob, datetime, collections
+vhosts, *lists, measure = sys.argv[1:]
+nets = []
+for p in lists:
+    if os.path.isfile(p) and os.path.getsize(p):
+        for l in open(p):
+            l = l.split("#")[0].strip()
+            if l: nets.append(ipaddress.ip_network(l))
+        break
+measure = set(measure.split())
+def jet(ip):
+    try: a = ipaddress.ip_address(ip)
+    except ValueError: return False
+    return any(a in n for n in nets)
+rx = re.compile(r'^(\S+) \S+ \S+ \[([^\]]+)\] "(\S+) (\S+)[^"]*" (\d{3}) \S+ "[^"]*" "([^"]*)"')
+since = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=7)
+per = {}
+top403 = collections.Counter()
+for d in sorted(os.listdir(vhosts)):
+    logs = os.path.join(vhosts, d, "logs")
+    if not os.path.isdir(logs): continue
+    conf = os.path.join(vhosts, d, "conf", "nginx.conf")
+    try: apache = 'proxy_pass "https://127.0.0.1:7081"' in open(conf, errors="ignore").read()
+    except OSError: continue
+    names = ["proxy_access_ssl_log", "proxy_access_ssl_log.processed"] if apache else ["access_ssl_log", "access_ssl_log.processed"]
+    c = collections.Counter()
+    for n in names:
+        p = os.path.join(logs, n)
+        if not os.path.isfile(p): continue
+        with open(p, errors="ignore") as fh:
+            for line in fh:
+                if "xmlrpc.php" not in line: continue
+                m = rx.match(line)
+                if not m or not m.group(4).split("?")[0].endswith("/xmlrpc.php"): continue
+                try: t = datetime.datetime.strptime(m.group(2), "%d/%b/%Y:%H:%M:%S %z")
+                except ValueError: continue
+                if t < since: continue
+                ip, st, ua = m.group(1), m.group(5), m.group(6)
+                j = jet(ip)
+                c[("jet" if j else "altri", "403" if st == "403" else ("2xx" if st[0] == "2" else "altro"))] += 1
+                if st == "403" and not j: top403[(ip, ua[:60])] += 1
+    if c: per[d] = c
+print(f"  xmlrpc.php negli ultimi 7 giorni (log nginx dei siti), IP Jetpack = elenco attuale ({len(nets)} reti)")
+print(f"  {'sito':40} {'misura':6} {'Jet 403':>7} {'Jet 2xx':>7} {'altri 403':>9} {'altri 2xx':>9}")
+serve, cand = [], []
+for d, c in sorted(per.items(), key=lambda x: -sum(x[1].values())):
+    m = d in measure
+    print(f"  {d:40} {'sì' if m else 'no':6} {c[('jet','403')]:7} {c[('jet','2xx')]:7} {c[('altri','403')]:9} {c[('altri','2xx')]:9}")
+    if m and c[("jet", "403")]: serve.append(d)
+    if not m and c[("altri", "2xx")] >= 100: cand.append(f"{d} ({c[('altri','2xx')]})")
+print("  403 da IP non Jetpack, i più frequenti (IP, user agent):")
+for (ip, ua), n in top403.most_common(10):
+    print(f"    {n:6}  {ip:39} {ua}")
+print("SERVE: " + (("sì, Jetpack respinto su: " + ", ".join(serve)) if serve else ("no: nessun 403 da IP Jetpack" + (" (ma ci sono siti con la misura: l'eccezione non costa niente)" if measure else ""))))
+if cand:
+    print("DA PROPORRE (senza misura, ≥100 risposte 2xx a xmlrpc.php da IP non Jetpack, probabile forza bruta): " + ", ".join(cand))
+PY
+}
+
+do_check() {
+    local want d st mode
+    [ -x "$BIN" ] && cmp -s "$SELF" "$BIN" && info "script installato in $BIN" || info "script in $BIN: $([ -x "$BIN" ] && echo "diverso da questo" || echo "non installato")"
+    for u in $UNITS; do
+        [ -f /etc/systemd/system/$u ] && info "$u: $(systemctl is-enabled $u 2>/dev/null) / $(systemctl is-active $u 2>/dev/null)"
+    done
+    [ -s "$IPS" ] && info "elenco IP: $(wc -l <"$IPS") reti, aggiornato il $(date -r "$IPS" +%d/%m/%Y)" || info "elenco IP non ancora generato"
+    [ -s "$EXTRA" ] && info "IP in più da $EXTRA: $(grep -vc '^\s*\(#\|$\)' "$EXTRA")"
+    realip_check
+    want=$(sites_with_measure)
+    info "siti con la misura «$MEASURE»: $(printf '%s\n' "$want" | grep -c .)"
+    for d in $want; do
+        mode=$(site_mode "$d")
+        if excluded "$d"; then st="escluso"
+        elif block_current "$d"; then st="eccezione attiva"
+        elif grep -qs -e "jetpack-allow.inc" -e "jetpack-xmlrpc" "$VHOSTS/$d/conf/vhost_nginx.conf"; then st="eccezione fatta a mano (sync la porta nel pacchetto se identica)"
+        else st="senza eccezione"; fi
+        printf '    %-40s %-7s %s\n' "$d" "${mode:-?}" "$st"
+    done
+    for d in $(sites_with_block); do
+        printf '%s\n' "$want" | grep -qx "$d" || warn "$d: blocco del pacchetto ma misura non più attiva (sync lo toglie)"
+    done
+    log_report "$want"
+}
+
+# --------------------------------------------- install / uninstall
+do_install() {
+    local b
+    b="$BACKUP_ROOT/$(date +%Y%m%d-%H%M%S)-install"
+    mkdir -p "$b" "$SHARE" "$CONF_DIR"
+    for f in "$BIN" /etc/systemd/system/$NAME.service /etc/systemd/system/$NAME.timer; do [ -f "$f" ] && cp -a "$f" "$b/"; done
+    if [ "$SELF" != "$BIN" ]; then
+        install -m 0755 "$SELF" "$BIN"
+        install -m 0644 "$SRC/jetpack-ips-v4.txt" "$SHARE/jetpack-ips-v4.txt"
+        install -m 0644 "$SRC/$NAME.service" /etc/systemd/system/$NAME.service
+        install -m 0644 "$SRC/$NAME.timer" /etc/systemd/system/$NAME.timer
+    fi
+    [ -f "$EXTRA" ] || printf '# CIDR IPv4 in più ammessi a xmlrpc.php (uno per riga, con un commento su chi sono)\n' >"$EXTRA"
+    [ -f "$EXCLUDE" ] || printf '# Domini esclusi dall'\''eccezione Jetpack (uno per riga)\n' >"$EXCLUDE"
+    systemctl daemon-reload
+    systemctl enable --now $NAME.timer >/dev/null
+    do_update_ips
+    do_sync
+    info "installato (copia dei file di prima in $b); timer: $(systemctl list-timers $NAME.timer --no-legend | awk '{print $1, $2}')"
+}
+
+do_uninstall() {
+    local b d ko=0
+    b="$BACKUP_ROOT/$(date +%Y%m%d-%H%M%S)-uninstall"
+    mkdir -p "$b"
+    systemctl disable --now $NAME.timer >/dev/null 2>&1 || true
+    for d in $(sites_with_block); do apply_site "$d" del "$b" || ko=$((ko+1)); done
+    [ "$ko" -eq 0 ] || die "$ko siti non ripuliti: file comuni lasciati (copie in $b)"
+    for f in "$ALLOW" "$NGX_APACHE_INC" "$APACHE_CONF" "$IPS" /etc/systemd/system/$NAME.service /etc/systemd/system/$NAME.timer "$BIN"; do
+        [ -f "$f" ] && cp -a "$f" "$b/" && rm -f "$f"
+    done
+    systemctl daemon-reload
+    configs_ok && reload_web || warn "configurazione non valida dopo la rimozione: controllare"
+    info "rimosso (copie in $b); $EXTRA e $EXCLUDE lasciati"
+}
+
+case "${1:-}" in
+    check)      do_check ;;
+    install)    do_install ;;
+    sync)       do_update_ips; do_sync ;;
+    update-ips) do_update_ips ;;
+    uninstall)  do_uninstall ;;
+    *) echo "uso: $0 check|install|sync|update-ips|uninstall" >&2; exit 2 ;;
+esac

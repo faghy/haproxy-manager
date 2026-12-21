@@ -1,0 +1,10 @@
+[Unit]
+Description=Eccezione Jetpack a xmlrpc.php, ogni giorno
+
+[Timer]
+OnCalendar=*-*-* 04:27
+RandomizedDelaySec=20m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

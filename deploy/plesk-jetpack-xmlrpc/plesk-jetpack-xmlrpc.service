@@ -1,0 +1,8 @@
+[Unit]
+Description=Eccezione Jetpack a xmlrpc.php: aggiorna l'elenco IP e allinea i siti con la misura del WP Toolkit
+After=network-online.target nginx.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/plesk-jetpack-xmlrpc sync
