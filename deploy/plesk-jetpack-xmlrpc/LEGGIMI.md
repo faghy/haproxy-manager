@@ -17,11 +17,16 @@ server9, il 21/12.
 ```
 
 Il comando non modifica niente e mostra:
-- i siti con la misura attiva, il modo in cui servono PHP (Apache oppure
-  PHP-FPM da nginx) e se hanno già l'eccezione;
+- i siti con la misura attiva, il modo in cui servono PHP (Apache, riconosciuto
+  da `proxy_pass "https://…:7081"`, oppure PHP-FPM da nginx) e se hanno già
+  l'eccezione;
 - se nginx prende l'IP reale solo da HAProxy (`set_real_ip_from`);
-- dai log nginx dei siti, le richieste a `xmlrpc.php` degli ultimi 7 giorni:
-  403 e 2xx, separati tra IP Jetpack e gli altri;
+- dai log dei siti, le richieste a `xmlrpc.php` degli ultimi 7 giorni: 403 e
+  2xx, separati tra IP Jetpack e gli altri. Legge anche i log ruotati
+  (`.processed*` e `.gz`). Con PHP via Apache legge sia `proxy_access_ssl_log`
+  (nginx, l'unico che vede i 403 della misura) sia `access_ssl_log` (Apache,
+  spesso l'unico con lo storico); dei due prende il valore più alto, perché
+  una richiesta passata ad Apache compare in tutti e due;
 - la riga `SERVE:`. Vale «sì» se un sito con la misura ha respinto IP Jetpack;
 - la riga `DA PROPORRE:`. Elenca i siti senza la misura con almeno 100 risposte
   2xx a `xmlrpc.php` da IP non Jetpack, probabile forza bruta. Lì si può
@@ -38,7 +43,6 @@ ci sono siti con la misura e Jetpack o WooCommerce Payments.
 | `/etc/systemd/system/plesk-jetpack-xmlrpc.{service,timer}` | ogni giorno verso le 04:30: `sync` |
 | `/var/lib/plesk-jetpack-xmlrpc/ips.txt` | elenco attuale (CIDR IPv4) |
 | `/etc/nginx/dueclic/jetpack-allow.inc` | `allow` per ogni rete dell'elenco, poi `deny all` |
-| `/etc/nginx/dueclic/jetpack-xmlrpc-apache.inc` | `location = /xmlrpc.php` → Apache (:7081), solo IP ammessi |
 | `/etc/apache2/dueclic/jetpack-xmlrpc.conf` | `<If>` su `/xmlrpc.php` con `Require ip …` |
 | `/etc/dueclic/jetpack-xmlrpc-extra.txt` | reti in più, scritte a mano (vuoto all'inizio) |
 | `/etc/dueclic/jetpack-xmlrpc-esclusi.txt` | domini da non toccare (vuoto all'inizio) |
@@ -48,8 +52,12 @@ Su ogni sito con la misura attiva aggiunge alla fine dei file un blocco tra
 Il resto dei file non viene toccato:
 
 - **PHP via Apache:**
-  - `conf/vhost_nginx.conf` include `jetpack-xmlrpc-apache.inc`. La
-    `location =` vince su `location ~* xmlrpc.php { deny all; }` del WP Toolkit;
+  - `conf/vhost_nginx.conf` contiene `location = /xmlrpc.php` con l'elenco e
+    `proxy_pass` verso lo stesso indirizzo Apache del `location /` di Plesk:
+    `127.0.0.1:7081` oppure `IP_del_sito:7081` (server4). Se Apache ha i
+    VirtualHost legati all'IP, un altro indirizzo porterebbe al vhost
+    sbagliato. La `location =` vince su `location ~* xmlrpc.php { deny all; }`
+    del WP Toolkit;
   - `conf/vhost.conf` e `conf/vhost_ssl.conf` includono `jetpack-xmlrpc.conf`.
     Ci vuole `<If>`: un `<Files xmlrpc.php>` perde contro quello del WP Toolkit.
 - **PHP-FPM servito da nginx:** `conf/vhost_nginx.conf` contiene
@@ -59,7 +67,9 @@ Il resto dei file non viene toccato:
 Il pacchetto salta, e lo segnala, i siti che hanno già regole su `xmlrpc` fatte
 a mano fuori dal blocco. Le righe `include …jetpack-xmlrpc-apache.inc;` e
 `Include …jetpack-xmlrpc.conf` messe a mano (come su server9 il 21/12) vengono
-riconosciute e portate dentro il blocco.
+riconosciute e sostituite dal blocco. Il vecchio file
+`/etc/nginx/dueclic/jetpack-xmlrpc-apache.inc` resta inutilizzato fino a
+`uninstall`, che lo toglie.
 
 ## Uso
 

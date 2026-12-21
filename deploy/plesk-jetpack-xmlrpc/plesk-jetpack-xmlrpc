@@ -14,8 +14,9 @@
 # Su ogni sito con la misura attiva (WP Toolkit scrive «Block access to
 # xmlrpc.php» in conf/nginx.conf) aggiunge un blocco delimitato da
 # «# BEGIN/END dueclic plesk-jetpack-xmlrpc»:
-#   - PHP via Apache: conf/vhost_nginx.conf include jetpack-xmlrpc-apache.inc
-#     (location = /xmlrpc.php → Apache solo per gli IP dell'elenco) e
+#   - PHP via Apache: conf/vhost_nginx.conf ha location = /xmlrpc.php → Apache
+#     solo per gli IP dell'elenco, verso lo stesso indirizzo del «location /» di
+#     Plesk (127.0.0.1:7081 o IP_del_sito:7081); e
 #     conf/vhost.conf, conf/vhost_ssl.conf includono jetpack-xmlrpc.conf
 #     (<If> con Require ip: un <Files> perde contro quello del WP Toolkit);
 #   - PHP-FPM servito da nginx: location = /xmlrpc.php con l'elenco e
@@ -130,15 +131,17 @@ render_apache() {  # $1 = file con l'elenco
     echo '</If>'
 }
 
-render_nginx_apache_inc() {
-    cat <<EOF
-# location = /xmlrpc.php per i siti con PHP via Apache: passa ad Apache solo gli
+# location = /xmlrpc.php per un sito con PHP via Apache: passa ad Apache solo gli
 # IP dell'elenco (l'= vince sul «location ~* xmlrpc.php { deny all; }» del
-# WP Toolkit). Direttive proxy come nel «location /» generato da Plesk.
+# WP Toolkit). Stesso indirizzo Apache del «location /» generato da Plesk
+# (127.0.0.1 o l'IP del sito: con VirtualHost legati all'IP, un altro
+# indirizzo finirebbe nel vhost sbagliato), stesse direttive proxy.
+render_nginx_apache_site() {  # $1 = destinazione, es. https://89.163.148.29:7081
+	cat <<EOF
 location = /xmlrpc.php {
 	include $ALLOW;
 	proxy_read_timeout 90;
-	proxy_pass "https://127.0.0.1:7081";
+	proxy_pass "$1";
 	proxy_hide_header upgrade;
 	proxy_ssl_server_name on;
 	proxy_ssl_name \$host;
@@ -170,21 +173,20 @@ do_update_ips() {
     list=$(mktemp)
     build_ip_list >"$list" || { rm -f "$list"; die "elenco IP non valido"; }
     [ -s "$list" ] || { rm -f "$list"; die "elenco IP vuoto"; }
-    if [ -f "$IPS" ] && cmp -s "$list" "$IPS" && [ -f "$ALLOW" ] && [ -f "$APACHE_CONF" ] && [ -f "$NGX_APACHE_INC" ]; then
+    if [ -f "$IPS" ] && cmp -s "$list" "$IPS" && [ -f "$ALLOW" ] && [ -f "$APACHE_CONF" ]; then
         rm -f "$list"; info "elenco IP invariato ($(wc -l <"$IPS") reti)"; return 0
     fi
     b="$BACKUP_ROOT/$(date +%Y%m%d-%H%M%S)-update-ips"
     mkdir -p "$b"
-    for f in "$IPS" "$ALLOW" "$APACHE_CONF" "$NGX_APACHE_INC"; do [ -f "$f" ] && cp -a "$f" "$b/"; done
+    for f in "$IPS" "$ALLOW" "$APACHE_CONF"; do [ -f "$f" ] && cp -a "$f" "$b/"; done
     install -m 0644 "$list" "$IPS"
     render_allow "$list" >"$ALLOW.new" && mv "$ALLOW.new" "$ALLOW"
     render_apache "$list" >"$APACHE_CONF.new" && mv "$APACHE_CONF.new" "$APACHE_CONF"
-    render_nginx_apache_inc >"$NGX_APACHE_INC.new" && mv "$NGX_APACHE_INC.new" "$NGX_APACHE_INC"
-    chmod 0644 "$ALLOW" "$APACHE_CONF" "$NGX_APACHE_INC"
+    chmod 0644 "$ALLOW" "$APACHE_CONF"
     rm -f "$list"
     if ! configs_ok; then
         warn "configurazione non valida con il nuovo elenco: rimetto quello di prima"
-        for f in "$IPS" "$ALLOW" "$APACHE_CONF" "$NGX_APACHE_INC"; do
+        for f in "$IPS" "$ALLOW" "$APACHE_CONF"; do
             if [ -f "$b/$(basename "$f")" ]; then cp -a "$b/$(basename "$f")" "$f"; else rm -f "$f"; fi
         done
         die "update-ips fallito (copia in $b)"
@@ -205,9 +207,12 @@ excluded() { [ -s "$EXCLUDE" ] && grep -v '^#' "$EXCLUDE" | awk '{print $1}' | g
 
 site_mode() {  # apache | fpm | ""
     local c="$VHOSTS/$1/conf/nginx.conf"
-    if grep -q 'proxy_pass "https://127.0.0.1:7081"' "$c" 2>/dev/null; then echo apache
+    if grep -qE 'proxy_pass "https://[^"]+:7081"' "$c" 2>/dev/null; then echo apache
     elif grep -q 'fastcgi_pass "unix:' "$c" 2>/dev/null; then echo fpm
     else echo ""; fi
+}
+site_apache() {  # destinazione Apache del «location /» di Plesk
+    grep -oE 'proxy_pass "https://[^"]+:7081"' "$VHOSTS/$1/conf/nginx.conf" | head -1 | sed 's/^proxy_pass "\(.*\)"$/\1/'
 }
 site_socket() {
     grep -o 'fastcgi_pass "unix:[^"]*"' "$VHOSTS/$1/conf/nginx.conf" | head -1 | sed 's/^fastcgi_pass "unix:\(.*\)"$/\1/'
@@ -278,7 +283,7 @@ apply_site() {  # $1 dominio, $2 add|del, $3 cartella backup
     for f in vhost_nginx.conf vhost.conf vhost_ssl.conf; do strip_block "$c/$f"; done
     if [ "$act" = add ]; then
         if [ "$mode" = apache ]; then
-            echo "include $NGX_APACHE_INC;" | append_block "$c/vhost_nginx.conf"
+            render_nginx_apache_site "$(site_apache "$d")" | append_block "$c/vhost_nginx.conf"
             echo "Include $APACHE_CONF" | append_block "$c/vhost.conf"
             echo "Include $APACHE_CONF" | append_block "$c/vhost_ssl.conf"
         else
@@ -319,7 +324,7 @@ block_current() {  # $1 dominio
     mode=$(site_mode "$1")
     grep -qF "$BEGIN" "$c/vhost_nginx.conf" 2>/dev/null || return 1
     if [ "$mode" = apache ]; then
-        grep -qF "include $NGX_APACHE_INC;" "$c/vhost_nginx.conf" \
+        grep -qF "proxy_pass \"$(site_apache "$1")\";" "$c/vhost_nginx.conf" \
             && grep -qF "$BEGIN" "$c/vhost_ssl.conf" 2>/dev/null && grep -qF "$BEGIN" "$c/vhost.conf" 2>/dev/null
     else
         grep -qF "fastcgi_pass \"unix:$(site_socket "$1")\";" "$c/vhost_nginx.conf"
@@ -327,7 +332,7 @@ block_current() {  # $1 dominio
 }
 
 do_sync() {
-    [ -f "$ALLOW" ] && [ -f "$APACHE_CONF" ] && [ -f "$NGX_APACHE_INC" ] || do_update_ips
+    [ -f "$ALLOW" ] && [ -f "$APACHE_CONF" ] || do_update_ips
     local b d ok=0 ko=0 skip=0 want rc
     b="$BACKUP_ROOT/$(date +%Y%m%d-%H%M%S)-sync"
     want=$(sites_with_measure)
@@ -363,7 +368,7 @@ realip_check() {
 
 log_report() {  # $1 = siti con la misura (uno per riga)
     python3 -I - "$VHOSTS" "$IPS" "$SHARE/jetpack-ips-v4.txt" "$SRC/jetpack-ips-v4.txt" "$1" <<'PY'
-import sys, os, re, ipaddress, glob, datetime, collections
+import sys, os, re, ipaddress, glob, gzip, datetime, collections
 vhosts, *lists, measure = sys.argv[1:]
 nets = []
 for p in lists:
@@ -378,21 +383,24 @@ def jet(ip):
     except ValueError: return False
     return any(a in n for n in nets)
 rx = re.compile(r'^(\S+) \S+ \S+ \[([^\]]+)\] "(\S+) (\S+)[^"]*" (\d{3}) \S+ "[^"]*" "([^"]*)"')
+apache_rx = re.compile(r'proxy_pass "https://[^"]+:7081"')
 since = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=7)
-per = {}
-top403 = collections.Counter()
-for d in sorted(os.listdir(vhosts)):
-    logs = os.path.join(vhosts, d, "logs")
-    if not os.path.isdir(logs): continue
-    conf = os.path.join(vhosts, d, "conf", "nginx.conf")
-    try: apache = 'proxy_pass "https://127.0.0.1:7081"' in open(conf, errors="ignore").read()
-    except OSError: continue
-    names = ["proxy_access_ssl_log", "proxy_access_ssl_log.processed"] if apache else ["access_ssl_log", "access_ssl_log.processed"]
+oldest_mtime = since.timestamp() - 86400
+def family(logs, base):
+    """Il log corrente e i ruotati (.processed, .processed.N, .gz) toccati negli ultimi 8 giorni."""
+    out = []
+    for p in glob.glob(os.path.join(logs, base)) + glob.glob(os.path.join(logs, base + ".*")):
+        try:
+            if os.path.isfile(p) and os.path.getmtime(p) >= oldest_mtime: out.append(p)
+        except OSError: pass
+    return out
+def count(paths, top):
     c = collections.Counter()
-    for n in names:
-        p = os.path.join(logs, n)
-        if not os.path.isfile(p): continue
-        with open(p, errors="ignore") as fh:
+    for p in paths:
+        try:
+            fh = gzip.open(p, "rt", errors="ignore") if p.endswith(".gz") else open(p, errors="ignore")
+        except OSError: continue
+        with fh:
             for line in fh:
                 if "xmlrpc.php" not in line: continue
                 m = rx.match(line)
@@ -403,7 +411,27 @@ for d in sorted(os.listdir(vhosts)):
                 ip, st, ua = m.group(1), m.group(5), m.group(6)
                 j = jet(ip)
                 c[("jet" if j else "altri", "403" if st == "403" else ("2xx" if st[0] == "2" else "altro"))] += 1
-                if st == "403" and not j: top403[(ip, ua[:60])] += 1
+                if st == "403" and not j and top is not None: top[(ip, ua[:60])] += 1
+    return c
+per = {}
+top403 = collections.Counter()
+for d in sorted(os.listdir(vhosts)):
+    logs = os.path.join(vhosts, d, "logs")
+    if not os.path.isdir(logs): continue
+    try: apache = bool(apache_rx.search(open(os.path.join(vhosts, d, "conf", "nginx.conf"), errors="ignore").read()))
+    except OSError: continue
+    # PHP via Apache: nginx scrive proxy_access_ssl_log (anche i 403 della misura, che
+    # non arrivano ad Apache), Apache access_ssl_log (spesso con lo storico ruotato).
+    # Una richiesta passata ad Apache sta in tutti e due: per ogni voce il massimo.
+    # PHP-FPM servito da nginx: solo access_ssl_log.
+    if apache:
+        tp, ta = collections.Counter(), collections.Counter()
+        a = count(family(logs, "proxy_access_ssl_log"), tp)
+        b = count(family(logs, "access_ssl_log"), ta)
+        c = collections.Counter({k: max(a[k], b[k]) for k in set(a) | set(b)})
+        for k in set(tp) | set(ta): top403[k] += max(tp[k], ta[k])
+    else:
+        c = count(family(logs, "access_ssl_log"), top403)
     if c: per[d] = c
 print(f"  xmlrpc.php negli ultimi 7 giorni (log nginx dei siti), IP Jetpack = elenco attuale ({len(nets)} reti)")
 print(f"  {'sito':40} {'misura':6} {'Jet 403':>7} {'Jet 2xx':>7} {'altri 403':>9} {'altri 2xx':>9}")
